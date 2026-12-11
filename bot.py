@@ -1,11 +1,9 @@
 File "/home/runner/work/bist-sinyal-botu/bist-sinyal-botu/bot.py", line 227
-    max_loss_streak = max_consecutive_losses
-SyntaxError: expected 'except' or 'finally' block
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+SyntaxError: invalid syntax
 ```[span_1](start_span)[span_1](end_span)
 
-`compute_report_card` fonksiyonundaki `try:` bloğunun altındaki `return (...)` ve `except Exception as e:` satırları yapıştırma sırasında eksik kalmış[span_2](start_span)[span_2](end_span).
-
-Aşağıda dosyanın tamamını eksiksiz olarak yeniden bırakıyorum; kodu seçip kopyalarken en alta kadar inip tamamının seçildiğinden emin olarak `bot.py` içine yapıştırabilirsin:
+Mobilde tarayıcı editöründe düzenlerken veya yapıştırırken satır kayması ya da eksik/fazla karakter kalmış olabilir. Tekrar uğraşmadan doğrudan tamamını temizleyip tek parça olarak yapıştırabileceğin eksiksiz `bot.py` kodunu aşağıya bırakıyorum:
 
 ```python
 import os
