@@ -26,13 +26,13 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Sayisal Cekirdek: Kademeli TP1/TP2 + SL + SMA20 Trend Takibi + 1d/1wk Rejim
+# Sayisal Cekirdek: Hafif Kademeli TP + 2.0xSL + %60 SMA20 Trend Takibi + 1d/1wk Rejim
 ATR_PERIOD = 14
-SL_ATR_MULT = 1.5
-TP1_ATR_MULT = 2.0
-TP2_ATR_MULT = 4.0
-TP1_SIZE_FRAC = 0.50
-TP2_SIZE_FRAC = 0.25  # Kalan %25 pay SMA20 altinda kapanisa kadar tasinir
+SL_ATR_MULT = 2.0
+TP1_ATR_MULT = 2.5
+TP2_ATR_MULT = 4.5
+TP1_SIZE_FRAC = 0.25
+TP2_SIZE_FRAC = 0.15  # Kalan %60 pay SMA20 altinda kapanisa kadar tasinir
 MOVE_STOP_TO_BE_ON_TP1 = True
 
 REQUIRE_BULL_REGIME = True
@@ -122,7 +122,6 @@ def simulate_scaled_tp_sl_returns(opens, highs, lows, closes, sma20s, atrs, cost
 
     tp1_frac = float(np.clip(TP1_SIZE_FRAC, 0.0, 1.0))
     tp2_frac = float(np.clip(TP2_SIZE_FRAC, 0.0, 1.0 - tp1_frac))
-    rem_frac_init = max(0.0, 1.0 - tp1_frac - tp2_frac)
 
     for i in range(n - 1):
         entry = opens[i + 1]
@@ -150,7 +149,6 @@ def simulate_scaled_tp_sl_returns(opens, highs, lows, closes, sma20s, atrs, cost
 
             active_stop = entry if (MOVE_STOP_TO_BE_ON_TP1 and tp1_hit) else sl_price
 
-            # Oncelik 1: Stop seviyesi
             if l <= active_stop:
                 leg_ret = ((active_stop - entry) / entry) - cost_rate
                 realized_pnl_sum += rem_pos * leg_ret
@@ -158,7 +156,6 @@ def simulate_scaled_tp_sl_returns(opens, highs, lows, closes, sma20s, atrs, cost
                 closed_all = True
                 break
 
-            # Oncelik 2: Kademeli TP1
             if (not tp1_hit) and tp1_frac > 0.0 and h >= tp1_price:
                 leg_size = min(tp1_frac, rem_pos)
                 leg_ret = ((tp1_price - entry) / entry) - cost_rate
@@ -169,7 +166,6 @@ def simulate_scaled_tp_sl_returns(opens, highs, lows, closes, sma20s, atrs, cost
                     closed_all = True
                     break
 
-            # Oncelik 3: Kademeli TP2
             if (not tp2_hit) and tp2_frac > 0.0 and h >= tp2_price:
                 leg_size = min(tp2_frac, rem_pos)
                 leg_ret = ((tp2_price - entry) / entry) - cost_rate
@@ -180,7 +176,6 @@ def simulate_scaled_tp_sl_returns(opens, highs, lows, closes, sma20s, atrs, cost
                     closed_all = True
                     break
 
-            # Oncelik 4: SMA20 altinda kapanis ile kalan kismi kapatma
             if EXIT_BELOW_SMA20 and (not np.isnan(s)) and (c < s) and rem_pos > 1e-9:
                 leg_ret = ((c - entry) / entry) - cost_rate
                 realized_pnl_sum += rem_pos * leg_ret
@@ -335,7 +330,7 @@ def compute_report_card(panel_df, feature_cols):
         max_loss_streak = max_consecutive_losses(all_trade_rets)
 
         return (
-            f"📉 *{TEST_DAYS}G Karne [Kademeli TP + {SL_ATR_MULT:.1f}xSL] ({len(daily_returns)} Gun):*\n"
+            f"📉 *{TEST_DAYS}G Karne [Hafif TP + {SL_ATR_MULT:.1f}xSL] ({len(daily_returns)} Gun):*\n"
             f"• Islem: `{total_trades}` | Isabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
             f"• Ort. Islem (Exp): `%{exp_pct:+.2f}` | Maks. Ardisik Zarar: `{max_loss_streak}`"
         )
