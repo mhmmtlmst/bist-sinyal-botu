@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 import lightgbm as lgb
-from datetime import datetime, timedelta
+from datetime import datetime
 
 FALLBACK_BIST100 = [
     "AEFES.IS", "AGHOL.IS", "AHGAZ.IS", "AKBNK.IS", "AKSA.IS", "AKSEN.IS",
@@ -33,6 +33,8 @@ ACCOUNT_BALANCE = 100000
 RISK_PER_TRADE = 0.01
 MIN_PROBABILITY = 0.55
 WATCHLIST_COUNT = 3
+COST_RATE = 0.002        # Gidiş-dönüş komisyon + kayma varsayımı (%0.2)
+TEST_DAYS = 120          # ~6 aylık test penceresi (işlem günü)
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
@@ -97,9 +99,11 @@ def prepare_features_and_target(df, index_df):
     data["Rel_Strength_1d"] = data["Ret_1d"] - idx_ret_1d
     data["Index_Trend_20"] = idx_trend_20
 
+    # t gününde sinyal üretilip t+1 gününde (veya sonraki çubukta) gerçekleşen hedef
     next_open = data["Open"].shift(-1)
     next_high = data["High"].shift(-1)
     next_low = data["Low"].shift(-1)
+    next_close = data["Close"].shift(-1)
 
     target_tp = next_open + (TP_ATR_MULT * data["ATR"])
     target_sl = next_open - (STOP_ATR_MULT * data["ATR"])
@@ -108,7 +112,94 @@ def prepare_features_and_target(df, index_df):
     hit_sl = next_low <= target_sl
 
     data["Target"] = np.where(hit_tp & (~hit_sl), 1, 0)
+
+    # Gerçekleşen yaklaşık işlem getirisi (önce SL, sonra TP veya gün sonu kapanış)
+    tp_ret = (target_tp - next_open) / (next_open + 1e-9)
+    sl_ret = (target_sl - next_open) / (next_open + 1e-9)
+    close_ret = (next_close - next_open) / (next_open + 1e-9)
+
+    data["Trade_Ret"] = np.where(
+        hit_sl, sl_ret,
+        np.where(hit_tp, tp_ret, close_ret)
+    ) - COST_RATE
     return data
+
+
+def build_model(X_train, y_train):
+    pos_count = int((y_train == 1).sum())
+    neg_count = int((y_train == 0).sum())
+    scale_pos = min((neg_count / max(pos_count, 1)), 5.0)
+
+    model = lgb.LGBMClassifier(
+        n_estimators=140,
+        learning_rate=0.03,
+        num_leaves=15,
+        max_depth=4,
+        min_child_samples=40,
+        subsample=0.8,
+        colsample_bytree=0.8,
+        scale_pos_weight=scale_pos,
+        random_state=42,
+        verbose=-1
+    )
+    model.fit(X_train, y_train)
+    return model
+
+
+def compute_6m_report_card(panel_df, feature_cols):
+    """Son ~120 işlem günü için veri sızıntısız (out-of-window) model karnesi üretir."""
+    try:
+        df_valid = panel_df.dropna(subset=feature_cols + ["Trade_Ret", "Target"]).copy()
+        df_valid["Date"] = pd.to_datetime(df_valid["Date"])
+        unique_dates = sorted(df_valid["Date"].unique())
+
+        if len(unique_dates) < TEST_DAYS + 60:
+            return "📉 *6A Karne:* Yeterli geçmiş veri bulunamadı."
+
+        test_dates = unique_dates[-(TEST_DAYS + 1):-1]
+        cutoff_date = test_dates[0]
+
+        train_hist = df_valid[df_valid["Date"] < cutoff_date]
+        if len(train_hist) < 500:
+            return "📉 *6A Karne:* Eğitim penceresi için yeterli satır yok."
+
+        hist_model = build_model(train_hist[feature_cols], train_hist["Target"])
+
+        daily_returns = []
+        wins = 0
+        total_trades = 0
+
+        for dt in test_dates:
+            day_slice = df_valid[df_valid["Date"] == dt].copy()
+            if day_slice.empty:
+                continue
+            day_slice["Prob"] = hist_model.predict_proba(day_slice[feature_cols])[:, 1]
+            top_day = day_slice.sort_values(by="Prob", ascending=False).head(2)
+
+            day_ret = float(top_day["Trade_Ret"].mean())
+            daily_returns.append(day_ret)
+
+            for r in top_day["Trade_Ret"]:
+                total_trades += 1
+                if r > 0:
+                    wins += 1
+
+        if not daily_returns:
+            return "📉 *6A Karne:* Test penceresinde işlem oluşmadı."
+
+        eq = np.cumprod(1.0 + np.array(daily_returns))
+        total_ret_pct = (eq[-1] - 1.0) * 100.0
+        peak = np.maximum.accumulate(eq)
+        max_dd_pct = ((eq - peak) / peak).min() * 100.0
+        win_rate = (wins / max(total_trades, 1)) * 100.0
+
+        return (
+            f"📉 *Son ~6A Model Karnesi ({len(daily_returns)} Gün, En İyi 2/Gün):*\n"
+            f"• İşlem: `{total_trades}` | İsabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`"
+        )
+    except Exception as e:
+        print(f"Karne hesaplama hatası: {e}")
+        return "📉 *6A Karne:* Hesaplama sırasında uyarı oluştu."
 
 
 def send_telegram_message(text):
@@ -171,7 +262,6 @@ def run_daily_scan():
     last_bar_dt = index_df.index[-1]
     last_market_date = last_bar_dt.strftime("%Y-%m-%d")
 
-    # Bugünden 2 günden eski veri gelirse gecikme uyarısı ekle
     days_old = (datetime.now().date() - last_bar_dt.date()).days
     stale_note = "\n⚠️ _Not: Son veri 2+ gün eski görünüyor (tatil veya veri gecikmesi olabilir)._" if days_old >= 2 else ""
 
@@ -181,7 +271,7 @@ def run_daily_scan():
         "Index_Ret_1d", "Rel_Strength_1d", "Index_Trend_20"
     ]
 
-    train_frames = []
+    panel_frames = []
     latest_candidates = []
 
     for ticker in tickers:
@@ -197,40 +287,28 @@ def run_daily_scan():
                 continue
 
             processed = prepare_features_and_target(df, index_df)
+            symbol = ticker.replace(".IS", "")
+
             latest_row = processed.iloc[[-1]].copy()
-            latest_row["Ticker"] = ticker.replace(".IS", "")
+            latest_row["Ticker"] = symbol
             latest_candidates.append(latest_row)
 
-            train_df = processed.iloc[:-1].dropna(subset=feature_cols + ["Target"])
-            train_frames.append(train_df)
+            hist_df = processed.iloc[:-1].copy()
+            hist_df["Ticker"] = symbol
+            hist_df["Date"] = hist_df.index
+            panel_frames.append(hist_df)
         except Exception as e:
             print(f"{ticker} hatası: {e}")
 
-    if not train_frames or not latest_candidates:
+    if not panel_frames or not latest_candidates:
         send_telegram_message("⚠️ *BIST Bot Uyarısı:* Yeterli veri oluşturulamadı.")
         return
 
-    full_train = pd.concat(train_frames, axis=0)
-    X_train = full_train[feature_cols]
-    y_train = full_train["Target"]
+    panel_df = pd.concat(panel_frames, axis=0)
+    report_card_text = compute_6m_report_card(panel_df, feature_cols)
 
-    pos_count = int((y_train == 1).sum())
-    neg_count = int((y_train == 0).sum())
-    scale_pos = min((neg_count / max(pos_count, 1)), 5.0)
-
-    model = lgb.LGBMClassifier(
-        n_estimators=140,
-        learning_rate=0.03,
-        num_leaves=15,
-        max_depth=4,
-        min_child_samples=40,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        scale_pos_weight=scale_pos,
-        random_state=42,
-        verbose=-1
-    )
-    model.fit(X_train, y_train)
+    full_train = panel_df.dropna(subset=feature_cols + ["Target"])
+    model = build_model(full_train[feature_cols], full_train["Target"])
 
     candidates_df = pd.concat(latest_candidates, axis=0).dropna(subset=feature_cols)
     candidates_df["Prob"] = model.predict_proba(candidates_df[feature_cols])[:, 1]
@@ -267,7 +345,8 @@ def run_daily_scan():
         body = "🎯 *Öne Çıkan Sinyaller*\n\n" + "\n\n".join(signal_lines)
 
     footer = (
-        f"{stale_note}\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"{report_card_text}{stale_note}\n"
         "⚠️ _Tedbir/VBTS ve 09:55 açılış eşleşmesini kontrol edin. Yatırım tavsiyesi değildir._"
     )
     send_telegram_message(header + body + footer)
