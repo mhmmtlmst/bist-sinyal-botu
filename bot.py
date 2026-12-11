@@ -26,17 +26,16 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Sayisal Cekirdek ve Rejim Parametreleri
+# Yeni Sayisal Kurgu: Cok Gunluk Trend + 5 Gunluk Tutma
 ATR_PERIOD = 14
-STOP_ATR_MULT = 1.0
-TP_ATR_MULT = 1.2
+HOLD_DAYS = 5
 REQUIRE_BULL_REGIME = True
 REQUIRE_SMA20_SLOPE = True
 SMA20_SLOPE_LOOKBACK = 5
 MAX_ATR_PCT = 0.08
 ACCOUNT_BALANCE = 100000
 RISK_PER_TRADE = 0.01
-MIN_PROBABILITY = 0.56
+MIN_PROBABILITY = 0.52
 WATCHLIST_COUNT = 3
 COST_RATE = 0.002
 TEST_DAYS = 240
@@ -100,43 +99,36 @@ def prepare_features_and_target(df, index_df):
 
     data["Ret_1d"] = data["Close"].pct_change(1)
     data["Ret_5d"] = data["Close"].pct_change(5)
-    data["Dist_SMA20"] = (data["Close"] / (data["Close"].rolling(20).mean() + 1e-9)) - 1
+    data["Ret_10d"] = data["Close"].pct_change(10)
+
+    sma20 = data["Close"].rolling(20).mean()
+    sma50 = data["Close"].rolling(50).mean()
+    data["Dist_SMA20"] = (data["Close"] / (sma20 + 1e-9)) - 1
+    data["Dist_SMA50"] = (data["Close"] / (sma50 + 1e-9)) - 1
+
     data["Vol_Ratio_20"] = data["Volume"] / (data["Volume"].rolling(20).mean() + 1e-9)
     data["Candle_Pos"] = (data["Close"] - data["Low"]) / ((data["High"] - data["Low"]) + 1e-9)
 
     data["Quality_Setup"] = (
-        (data["Ret_1d"] > 0) &
-        (data["Vol_Ratio_20"] > 1.15) &
+        (data["Ret_5d"] > 0) &
+        (data["Vol_Ratio_20"] > 1.05) &
         (data["ATR_Pct"] <= MAX_ATR_PCT)
     ).astype(float)
 
     idx_close = index_df["Close"]
     regime_series, _ = build_regime_series(idx_close)
     data["Idx_Bull"] = regime_series.astype(float).reindex(data.index).fillna(0.0)
-    idx_ret_1d = idx_close.pct_change(1).reindex(data.index).fillna(0.0)
-    data["Rel_Strength_1d"] = data["Ret_1d"] - idx_ret_1d
 
-    next_open = data["Open"].shift(-1)
-    next_high = data["High"].shift(-1)
-    next_low = data["Low"].shift(-1)
-    next_close = data["Close"].shift(-1)
+    idx_ret_5d = idx_close.pct_change(5).reindex(data.index).fillna(0.0)
+    data["Rel_Strength_5d"] = data["Ret_5d"] - idx_ret_5d
 
-    target_tp = next_open + (TP_ATR_MULT * data["ATR"])
-    target_sl = next_open - (STOP_ATR_MULT * data["ATR"])
+    # Ertesi gun acilistan HOLD_DAYS sonraki kapanisa tutma getirisi
+    entry_price = data["Open"].shift(-1)
+    exit_price = data["Close"].shift(-HOLD_DAYS)
 
-    hit_tp = next_high >= target_tp
-    hit_sl = next_low <= target_sl
-
-    data["Target"] = np.where(hit_tp & (~hit_sl), 1, 0)
-
-    tp_ret = (target_tp - next_open) / (next_open + 1e-9)
-    sl_ret = (target_sl - next_open) / (next_open + 1e-9)
-    close_ret = (next_close - next_open) / (next_open + 1e-9)
-
-    data["Trade_Ret"] = np.where(
-        hit_sl, sl_ret,
-        np.where(hit_tp, tp_ret, close_ret)
-    ) - COST_RATE
+    fwd_ret = (exit_price - entry_price) / (entry_price + 1e-9)
+    data["Trade_Ret"] = fwd_ret - COST_RATE
+    data["Target"] = np.where(data["Trade_Ret"] > 0, 1, 0)
     return data
 
 
@@ -175,10 +167,11 @@ def compute_report_card(panel_df, feature_cols):
         df_valid["Date"] = pd.to_datetime(df_valid["Date"])
         unique_dates = sorted(df_valid["Date"].unique())
 
-        if len(unique_dates) < TEST_DAYS + 60:
+        min_required = TEST_DAYS + HOLD_DAYS + 60
+        if len(unique_dates) < min_required:
             return "📉 *Karne:* Yeterli gecmis veri bulunamadi."
 
-        test_dates = unique_dates[-(TEST_DAYS + 1):-1]
+        test_dates = unique_dates[-(TEST_DAYS + HOLD_DAYS):-HOLD_DAYS]
         cutoff_date = test_dates[0]
 
         train_hist = df_valid[df_valid["Date"] < cutoff_date]
@@ -227,7 +220,7 @@ def compute_report_card(panel_df, feature_cols):
         max_loss_streak = max_consecutive_losses(all_trade_rets)
 
         return (
-            f"📉 *{TEST_DAYS}G Karne [TP 1.2x / SL 1.0x] ({len(daily_returns)} Gun):*\n"
+            f"📉 *{TEST_DAYS}G Karne [{HOLD_DAYS}G Tutma + Trend] ({len(daily_returns)} Gun):*\n"
             f"• Islem: `{total_trades}` | Isabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
             f"• Ort. Islem (Exp): `%{exp_pct:+.2f}` | Maks. Ardisik Zarar: `{max_loss_streak}`"
         )
@@ -258,21 +251,17 @@ def format_stock_block(row, risk_tl, is_signal=True):
     ref_close = row["Close"]
     atr = row["ATR"]
     prob = row["Prob"] * 100
-    sl_dist = STOP_ATR_MULT * atr
-    tp_dist = TP_ATR_MULT * atr
-    stop_loss = ref_close - sl_dist
-    take_profit = ref_close + tp_dist
     max_entry = ref_close + (0.35 * atr)
-    suggested_shares = int(risk_tl / sl_dist) if sl_dist > 0 else 0
+    ref_stop_dist = max(1.5 * atr, 1e-6)
+    suggested_shares = int(risk_tl / ref_stop_dist) if atr > 0 else 0
 
     tag = "🔹" if is_signal else "👀"
     return (
-        f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | HacimX: `{row['Vol_Ratio_20']:.2f}`)\n"
+        f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | HacimX: `{row['Vol_Ratio_20']:.2f}` | 5G: `%{row['Ret_5d']*100:+.1f}`)\n"
         f"• Son Kapanis: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
         f"• Giris Ust Siniri: `{max_entry:.2f} TL`\n"
-        f"• 🎯 Kar Al: `{take_profit:.2f} TL` (`+{tp_dist/ref_close*100:.1f}%`)\n"
-        f"• 🛑 Zarar Durdur: `{stop_loss:.2f} TL` (`-{sl_dist/ref_close*100:.1f}%`)\n"
-        f"• ⚖️ Ornek Lot: `{suggested_shares} lot`"
+        f"• ⏳ Cikis Planı: `{HOLD_DAYS} is gunu` sonra kapanis\n"
+        f"• ⚖️ Ornek Lot (1.5x ATR bazli): `{suggested_shares} lot`"
     )
 
 
@@ -303,9 +292,10 @@ def run_daily_scan():
     is_bull_now = is_regime_favorable(idx_close)
 
     feature_cols = [
-        "ATR_Pct", "Ret_1d", "Ret_5d", "Dist_SMA20",
-        "Vol_Ratio_20", "Candle_Pos", "Quality_Setup",
-        "Idx_Bull", "Rel_Strength_1d"
+        "ATR_Pct", "Ret_1d", "Ret_5d", "Ret_10d",
+        "Dist_SMA20", "Dist_SMA50", "Vol_Ratio_20",
+        "Candle_Pos", "Quality_Setup", "Idx_Bull",
+        "Rel_Strength_5d"
     ]
 
     panel_frames = []
