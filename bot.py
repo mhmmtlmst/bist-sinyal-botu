@@ -1,4 +1,5 @@
 import os
+import json
 import requests
 import numpy as np
 import pandas as pd
@@ -25,11 +26,11 @@ FALLBACK_BIST100 = [
     "YKBNK.IS", "YYLGD.IS", "ZOREN.IS"
 ]
 INDEX_TICKER = "XU100.IS"
+PORTFOLIO_FILE = "portfolio_state.json"
 
-# Sayisal Cekirdek: SMA20 Cikis + 2.5x ATR Sert Stop + MIN_PROBABILITY Karne Filtresi
+# Sayisal Cekirdek: En Yuksek Getiri Kurgu (SMA20 Cikis + 2.5x ATR Sert Zarar Kes + 1d/1wk Rejim)
 ATR_PERIOD = 14
 HARD_STOP_ATR_MULT = 2.5
-BREAKEVEN_TRIGGER_ATR_MULT = 0.0  # Devre disi (getiriyi korumak icin)
 REQUIRE_BULL_REGIME = True
 REQUIRE_SMA20_SLOPE = True
 SMA20_SLOPE_LOOKBACK = 5
@@ -39,7 +40,7 @@ EXIT_BELOW_SMA20 = True
 MAX_ATR_PCT = 0.08
 MAX_RET_5D = 0.25
 MAX_DIST_SMA20 = 0.20
-ACCOUNT_BALANCE = 100000
+ACCOUNT_BALANCE = 30000
 RISK_PER_TRADE = 0.01
 MIN_PROBABILITY = 0.55
 WATCHLIST_COUNT = 3
@@ -48,6 +49,36 @@ TEST_DAYS = 240
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+
+
+def load_portfolio_state():
+    try:
+        with open(PORTFOLIO_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except FileNotFoundError:
+        state = {
+            "initial_balance": float(ACCOUNT_BALANCE),
+            "open_positions": [],
+            "closed_trades": [],
+        }
+
+    initial_balance = float(state.get("initial_balance", ACCOUNT_BALANCE))
+    open_positions = state.get("open_positions", [])
+    closed_trades = state.get("closed_trades", [])
+
+    realized_pnl = sum(float(t.get("net_pnl_tl", 0.0)) for t in closed_trades)
+    locked_cost = sum(float(p.get("entry_price", 0.0)) * int(p.get("shares", 0)) for p in open_positions)
+    total_equity_realized = initial_balance + realized_pnl
+    free_cash = max(0.0, total_equity_realized - locked_cost)
+
+    return {
+        "initial_balance": initial_balance,
+        "realized_pnl": realized_pnl,
+        "locked_cost": locked_cost,
+        "total_equity_realized": total_equity_realized,
+        "free_cash": free_cash,
+        "open_positions": open_positions,
+    }
 
 
 def get_bist100_tickers():
@@ -105,18 +136,7 @@ def is_regime_favorable(idx_close):
     return bool(val) if not pd.isna(val) else False
 
 
-def simulate_trend_with_hard_stop(
-    opens,
-    highs,
-    lows,
-    closes,
-    sma20s,
-    atrs,
-    hard_stop_mult,
-    be_trigger_mult,
-    exit_below_sma20,
-    cost_rate,
-):
+def simulate_trend_with_hard_stop(opens, highs, lows, closes, sma20s, atrs, hard_stop_mult, exit_below_sma20, cost_rate):
     n = len(opens)
     trade_rets = np.full(n, np.nan, dtype=float)
     targets = np.zeros(n, dtype=int)
@@ -132,27 +152,20 @@ def simulate_trend_with_hard_stop(
         if np.isnan(entry) or np.isnan(atr) or entry <= 0 or atr <= 0:
             continue
 
-        initial_stop = entry - (hard_stop_mult * atr)
-        be_trigger_price = entry + (be_trigger_mult * atr) if be_trigger_mult > 0 else np.inf
-        be_armed = False
+        hard_stop_price = entry - (hard_stop_mult * atr)
+        hard_stop_ret = (hard_stop_price - entry) / entry
 
         realized_ret = np.nan
         for j in range(i + 1, n):
-            h = highs[j]
             l = lows[j]
             c = closes[j]
             s = sma20s[j]
-            if np.isnan(h) or np.isnan(l) or np.isnan(c):
+            if np.isnan(l) or np.isnan(c):
                 continue
 
-            active_stop = entry if be_armed else initial_stop
-
-            if hard_stop_mult > 0 and l <= active_stop:
-                realized_ret = ((active_stop - entry) / entry) - cost_rate
+            if hard_stop_mult > 0 and l <= hard_stop_price:
+                realized_ret = hard_stop_ret - cost_rate
                 break
-
-            if (not be_armed) and be_trigger_mult > 0 and h >= be_trigger_price:
-                be_armed = True
 
             if exit_below_sma20 and (not np.isnan(s)) and (c < s):
                 realized_ret = ((c - entry) / entry) - cost_rate
@@ -210,9 +223,8 @@ def prepare_features_and_target(df, index_df):
         sma20s=data["SMA20"].to_numpy(dtype=float),
         atrs=data["ATR"].to_numpy(dtype=float),
         hard_stop_mult=HARD_STOP_ATR_MULT,
-        be_trigger_mult=BREAKEVEN_TRIGGER_ATR_MULT,
         exit_below_sma20=EXIT_BELOW_SMA20,
-        cost_rate=COST_RATE,
+        cost_rate=COST_RATE
     )
 
     data["Trade_Ret"] = trade_rets
@@ -284,11 +296,7 @@ def compute_report_card(panel_df, feature_cols):
 
             pool = qualified.copy()
             pool["Prob"] = hist_model.predict_proba(pool[feature_cols])[:, 1]
-            eligible = pool[pool["Prob"] >= MIN_PROBABILITY]
-            if eligible.empty:
-                continue
-
-            top_day = eligible.sort_values(by="Prob", ascending=False).head(2)
+            top_day = pool.sort_values(by="Prob", ascending=False).head(2)
 
             day_ret = float(top_day["Trade_Ret"].mean())
             daily_returns.append(day_ret)
@@ -312,13 +320,53 @@ def compute_report_card(panel_df, feature_cols):
         max_loss_streak = max_consecutive_losses(all_trade_rets)
 
         return (
-            f"📉 *{TEST_DAYS}G Karne [SMA20 + {HARD_STOP_ATR_MULT:.1f}xSL | P>={MIN_PROBABILITY:.2f}] ({len(daily_returns)} Gun):*\n"
+            f"📉 *{TEST_DAYS}G Karne [SMA20 + {HARD_STOP_ATR_MULT:.1f}xSL] ({len(daily_returns)} Gun):*\n"
             f"• Islem: `{total_trades}` | Isabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
             f"• Ort. Islem (Exp): `%{exp_pct:+.2f}` | Maks. Ardisik Zarar: `{max_loss_streak}`"
         )
     except Exception as e:
         print(f"Karne hesaplama hatasi: {e}")
         return "📉 *Karne:* Hesaplama sirasinda uyari olustu."
+
+
+def build_open_positions_section(portfolio_state, latest_map):
+    open_positions = portfolio_state["open_positions"]
+    if not open_positions:
+        return ""
+
+    lines = ["💼 *Acik Pozisyonlarim*"]
+    for pos in open_positions:
+        sym = str(pos.get("ticker", "")).upper()
+        shares = int(pos.get("shares", 0))
+        entry_price = float(pos.get("entry_price", 0.0))
+        saved_stop = pos.get("stop_price")
+
+        row = latest_map.get(sym)
+        if row is not None:
+            cur_close = float(row["Close"])
+            cur_sma20 = float(row["SMA20"])
+            cur_low = float(row["Low"])
+            pnl_tl = (cur_close - entry_price) * shares
+            pnl_pct = ((cur_close - entry_price) / entry_price) * 100.0 if entry_price > 0 else 0.0
+
+            alerts = []
+            if EXIT_BELOW_SMA20 and not np.isnan(cur_sma20) and cur_close < cur_sma20:
+                alerts.append("🔴 SMA20 Alti Kapanis")
+            if saved_stop is not None:
+                stop_val = float(saved_stop)
+                if cur_low <= stop_val or cur_close <= stop_val:
+                    alerts.append("🛑 Stop Seviyesi")
+            alert_str = f" | {' / '.join(alerts)}" if alerts else ""
+
+            stop_txt = f"{float(saved_stop):.2f} TL" if saved_stop is not None else "-"
+            lines.append(
+                f"• *{sym}* (`{shares} lot` @ `{entry_price:.2f}` -> `{cur_close:.2f} TL` | `{pnl_tl:+.1f} TL` / `%{pnl_pct:+.1f}`)\n"
+                f"  Stop: `{stop_txt}` | SMA20: `{cur_sma20:.2f} TL`{alert_str}"
+            )
+        else:
+            lines.append(f"• *{sym}* (`{shares} lot` @ `{entry_price:.2f} TL`) — _Veri bulunamadi_")
+
+    return "\n".join(lines) + "\n━━━━━━━━━━━━━━━━━━━━\n"
 
 
 def send_telegram_message(text):
@@ -338,15 +386,20 @@ def send_telegram_message(text):
         print(f"Telegram hatasi: {response.text}")
 
 
-def format_stock_block(row, risk_tl, is_signal=True):
+def format_stock_block(row, free_cash, is_signal=True):
     symbol = row["Ticker"]
-    ref_close = row["Close"]
-    atr = row["ATR"]
-    sma20 = row["SMA20"]
-    prob = row["Prob"] * 100
+    ref_close = float(row["Close"])
+    atr = float(row["ATR"])
+    sma20 = float(row["SMA20"])
+    prob = float(row["Prob"]) * 100.0
     max_entry = ref_close + (0.35 * atr)
     hard_stop_dist = HARD_STOP_ATR_MULT * atr
-    suggested_shares = int(risk_tl / hard_stop_dist) if hard_stop_dist > 0 else 0
+
+    # Serbest nakit bazli risk ve serbest nakti asmayan lot hesabi
+    cash_risk_tl = free_cash * RISK_PER_TRADE
+    risk_shares = int(cash_risk_tl / hard_stop_dist) if hard_stop_dist > 0 else 0
+    max_cash_shares = int(free_cash / ref_close) if ref_close > 0 else 0
+    suggested_shares = max(0, min(risk_shares, max_cash_shares))
 
     tag = "🔹" if is_signal else "👀"
     return (
@@ -354,11 +407,14 @@ def format_stock_block(row, risk_tl, is_signal=True):
         f"• Son Kapanis: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
         f"• Giris Ust Siniri: `{max_entry:.2f} TL`\n"
         f"• 🛑 Sert Stop ({HARD_STOP_ATR_MULT:.1f}x ATR) / Trend: `SMA20 ({sma20:.2f} TL)`\n"
-        f"• ⚖️ Ornek Lot ({HARD_STOP_ATR_MULT:.1f}x ATR bazli): `{suggested_shares} lot`"
+        f"• ⚖️ Serbest Nakit Lotu: `{suggested_shares} lot`"
     )
 
 
 def run_daily_scan():
+    portfolio_state = load_portfolio_state()
+    free_cash = portfolio_state["free_cash"]
+
     tickers = get_bist100_tickers()
     raw_data = yf.download(
         tickers + [INDEX_TICKER],
@@ -393,6 +449,7 @@ def run_daily_scan():
 
     panel_frames = []
     latest_candidates = []
+    latest_map = {}
 
     for ticker in tickers:
         try:
@@ -412,6 +469,7 @@ def run_daily_scan():
             latest_row = processed.iloc[[-1]].copy()
             latest_row["Ticker"] = symbol
             latest_candidates.append(latest_row)
+            latest_map[symbol] = latest_row.iloc[0]
 
             hist_df = processed.iloc[:-1].copy()
             hist_df["Ticker"] = symbol
@@ -441,19 +499,21 @@ def run_daily_scan():
     watchlist_picks = signal_pool.head(WATCHLIST_COUNT)
 
     idx_20d = idx_close.pct_change(20).iloc[-1] * 100
-    risk_tl = ACCOUNT_BALANCE * RISK_PER_TRADE
     regime_label = "Pozitif 1d+1wk Rejim" if is_bull_now else "Zayif/Rejim Disi"
 
     header = (
         f"📊 *BIST 100 Seans Oncesi Sinyal Raporu*\n"
         f"📅 Baz Veri Tarihi: `{last_market_date}`\n"
         f"📈 BIST100: `%{idx_20d:.2f}` ({regime_label}) | Taranan: `{len(candidates_df)}`\n"
+        f"💰 Serbest Nakit: `{free_cash:.0f} TL` | Bagli: `{portfolio_state['locked_cost']:.0f} TL`\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
     )
 
+    positions_section = build_open_positions_section(portfolio_state, latest_map)
+
     if REQUIRE_BULL_REGIME and not is_bull_now:
         watch_lines = [
-            format_stock_block(row, risk_tl, is_signal=False)
+            format_stock_block(row, free_cash, is_signal=False)
             for _, row in watchlist_picks.iterrows()
         ]
         body = (
@@ -463,7 +523,7 @@ def run_daily_scan():
         )
     elif top_picks.empty:
         watch_lines = [
-            format_stock_block(row, risk_tl, is_signal=False)
+            format_stock_block(row, free_cash, is_signal=False)
             for _, row in watchlist_picks.iterrows()
         ]
         body = (
@@ -473,7 +533,7 @@ def run_daily_scan():
         )
     else:
         signal_lines = [
-            format_stock_block(row, risk_tl, is_signal=True)
+            format_stock_block(row, free_cash, is_signal=True)
             for _, row in top_picks.iterrows()
         ]
         body = "🎯 *One Cikan Sinyaller*\n\n" + "\n\n".join(signal_lines)
@@ -483,7 +543,7 @@ def run_daily_scan():
         f"{report_card_text}{stale_note}\n"
         "⚠️ _Tedbir/VBTS ve 09:55 acilis eslesmesini kontrol edin. Yatirim tavsiyesi degildir._"
     )
-    send_telegram_message(header + body + footer)
+    send_telegram_message(header + positions_section + body + footer)
 
 
 if __name__ == "__main__":
