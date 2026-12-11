@@ -26,13 +26,14 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
+# Sadeleştirilmiş Parametreler
 ATR_PERIOD = 14
 STOP_ATR_MULT = 1.2
-TP_ATR_MULT = 1.2
+TP_ATR_MULT = 0.8
 REQUIRE_BULL_REGIME = True
 ACCOUNT_BALANCE = 100000
 RISK_PER_TRADE = 0.01
-MIN_PROBABILITY = 0.55
+MIN_PROBABILITY = 0.52
 WATCHLIST_COUNT = 3
 COST_RATE = 0.002
 TEST_DAYS = 120
@@ -64,14 +65,6 @@ def get_bist100_tickers():
     return FALLBACK_BIST100
 
 
-def calculate_rsi(series, period=14):
-    delta = series.diff()
-    gain = delta.clip(lower=0).rolling(period).mean()
-    loss = (-delta.clip(upper=0)).rolling(period).mean()
-    rs = gain / (loss + 1e-9)
-    return 100 - (100 / (1 + rs))
-
-
 def calculate_atr(df, period=14):
     high_low = df["High"] - df["Low"]
     high_close = (df["High"] - df["Close"].shift(1)).abs()
@@ -83,52 +76,56 @@ def calculate_atr(df, period=14):
 def prepare_features_and_target(df, index_df):
     data = df.copy()
     data["ATR"] = calculate_atr(data, ATR_PERIOD)
-    data["ATR_Pct"] = data["ATR"] / data["Close"]
-    data["Range_Pct"] = (data["High"] - data["Low"]) / (data["Close"] + 1e-9)
-    data["RSI"] = calculate_rsi(data["Close"], 14)
+    data["ATR_Pct"] = data["ATR"] / (data["Close"] + 1e-9)
 
     data["Ret_1d"] = data["Close"].pct_change(1)
     data["Ret_5d"] = data["Close"].pct_change(5)
-    data["Dist_SMA20"] = (data["Close"] / data["Close"].rolling(20).mean()) - 1
-    data["Dist_SMA50"] = (data["Close"] / data["Close"].rolling(50).mean()) - 1
+    data["Dist_SMA20"] = (data["Close"] / (data["Close"].rolling(20).mean() + 1e-9)) - 1
     data["Vol_Ratio_20"] = data["Volume"] / (data["Volume"].rolling(20).mean() + 1e-9)
     data["Candle_Pos"] = (data["Close"] - data["Low"]) / ((data["High"] - data["Low"]) + 1e-9)
 
+    # Sade momentum + hacim kalitesi filtresi
+    data["Quality_Setup"] = ((data["Ret_1d"] > 0) & (data["Vol_Ratio_20"] > 1.15)).astype(float)
+
     idx_close = index_df["Close"]
     idx_sma20 = idx_close.rolling(20).mean()
-    idx_bull = (idx_close > idx_sma20).astype(float).reindex(data.index).fillna(0.0)
-
+    data["Idx_Bull"] = (idx_close > idx_sma20).astype(float).reindex(data.index).fillna(0.0)
     idx_ret_1d = idx_close.pct_change(1).reindex(data.index).fillna(0.0)
-    idx_trend_20 = ((idx_close / idx_sma20) - 1).reindex(data.index).fillna(0.0)
-
-    data["Idx_Bull"] = idx_bull
-    data["Index_Ret_1d"] = idx_ret_1d
     data["Rel_Strength_1d"] = data["Ret_1d"] - idx_ret_1d
-    data["Index_Trend_20"] = idx_trend_20
 
-    # Seçenek B Hedef: Ertesi gün kapanışın açılıştan yüksek olması (next_close > next_open)
     next_open = data["Open"].shift(-1)
+    next_high = data["High"].shift(-1)
+    next_low = data["Low"].shift(-1)
     next_close = data["Close"].shift(-1)
 
-    data["Target"] = np.where(next_close > next_open, 1, 0)
-    data["Trade_Ret"] = ((next_close - next_open) / (next_open + 1e-9)) - COST_RATE
+    target_tp = next_open + (TP_ATR_MULT * data["ATR"])
+    target_sl = next_open - (STOP_ATR_MULT * data["ATR"])
+
+    hit_tp = next_high >= target_tp
+    hit_sl = next_low <= target_sl
+
+    data["Target"] = np.where(hit_tp & (~hit_sl), 1, 0)
+
+    tp_ret = (target_tp - next_open) / (next_open + 1e-9)
+    sl_ret = (target_sl - next_open) / (next_open + 1e-9)
+    close_ret = (next_close - next_open) / (next_open + 1e-9)
+
+    data["Trade_Ret"] = np.where(
+        hit_sl, sl_ret,
+        np.where(hit_tp, tp_ret, close_ret)
+    ) - COST_RATE
     return data
 
 
 def build_model(X_train, y_train):
-    pos_count = int((y_train == 1).sum())
-    neg_count = int((y_train == 0).sum())
-    scale_pos = min((neg_count / max(pos_count, 1)), 2.0)
-
     model = lgb.LGBMClassifier(
-        n_estimators=140,
+        n_estimators=100,
         learning_rate=0.03,
-        num_leaves=15,
-        max_depth=4,
-        min_child_samples=40,
+        num_leaves=12,
+        max_depth=3,
+        min_child_samples=50,
         subsample=0.8,
         colsample_bytree=0.8,
-        scale_pos_weight=scale_pos,
         random_state=42,
         verbose=-1
     )
@@ -165,8 +162,13 @@ def compute_6m_report_card(panel_df, feature_cols):
             if REQUIRE_BULL_REGIME and float(day_slice["Idx_Bull"].iloc[0]) < 0.5:
                 continue
 
-            day_slice["Prob"] = hist_model.predict_proba(day_slice[feature_cols])[:, 1]
-            top_day = day_slice.sort_values(by="Prob", ascending=False).head(2)
+            # Önce momentum+hacim kalitesi olanları öne al; yoksa tüm adaylara bak
+            qualified = day_slice[day_slice["Quality_Setup"] > 0.5]
+            pool = qualified if not qualified.empty else day_slice
+
+            pool = pool.copy()
+            pool["Prob"] = hist_model.predict_proba(pool[feature_cols])[:, 1]
+            top_day = pool.sort_values(by="Prob", ascending=False).head(2)
 
             day_ret = float(top_day["Trade_Ret"].mean())
             daily_returns.append(day_ret)
@@ -186,7 +188,7 @@ def compute_6m_report_card(panel_df, feature_cols):
         win_rate = (wins / max(total_trades, 1)) * 100.0
 
         return (
-            f"📉 *Son ~6A Model Karnesi [Open→Close] ({len(daily_returns)} Aktif Gün):*\n"
+            f"📉 *Son ~6A Karne [Sade TP 0.8x / SL 1.2x] ({len(daily_returns)} Gün):*\n"
             f"• İşlem: `{total_trades}` | İsabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`"
         )
     except Exception as e:
@@ -225,11 +227,11 @@ def format_stock_block(row, risk_tl, is_signal=True):
 
     tag = "🔹" if is_signal else "👀"
     return (
-        f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | RSI: `{row['RSI']:.0f}`)\n"
+        f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | HacimX: `{row['Vol_Ratio_20']:.2f}`)\n"
         f"• Son Kapanış: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
         f"• Giriş Üst Sınırı: `{max_entry:.2f} TL`\n"
-        f"• 🎯 Kar Al (Ref): `{take_profit:.2f} TL` (`+{tp_dist/ref_close*100:.1f}%`)\n"
-        f"• 🛑 Zarar Durdur (Ref): `{stop_loss:.2f} TL` (`-{sl_dist/ref_close*100:.1f}%`)\n"
+        f"• 🎯 Kar Al: `{take_profit:.2f} TL` (`+{tp_dist/ref_close*100:.1f}%`)\n"
+        f"• 🛑 Zarar Durdur: `{stop_loss:.2f} TL` (`-{sl_dist/ref_close*100:.1f}%`)\n"
         f"• ⚖️ Örnek Lot: `{suggested_shares} lot`"
     )
 
@@ -262,9 +264,9 @@ def run_daily_scan():
     is_bull_now = bool(idx_close.iloc[-1] > idx_sma20.iloc[-1])
 
     feature_cols = [
-        "ATR_Pct", "Range_Pct", "RSI", "Ret_1d", "Ret_5d",
-        "Dist_SMA20", "Dist_SMA50", "Vol_Ratio_20", "Candle_Pos",
-        "Idx_Bull", "Index_Ret_1d", "Rel_Strength_1d", "Index_Trend_20"
+        "ATR_Pct", "Ret_1d", "Ret_5d", "Dist_SMA20",
+        "Vol_Ratio_20", "Candle_Pos", "Quality_Setup",
+        "Idx_Bull", "Rel_Strength_1d"
     ]
 
     panel_frames = []
