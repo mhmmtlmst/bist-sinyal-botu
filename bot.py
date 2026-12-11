@@ -26,8 +26,9 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Sayisal Cekirdek: Sinirsiz Tutma + SMA20 Trend Cikis + Asiri Sicrama Filtresi
+# Sayisal Cekirdek: SMA20 Cikis + 2.5x ATR Sert Zarar Kes + 1d/1wk Rejim
 ATR_PERIOD = 14
+HARD_STOP_ATR_MULT = 2.5
 REQUIRE_BULL_REGIME = True
 REQUIRE_SMA20_SLOPE = True
 SMA20_SLOPE_LOOKBACK = 5
@@ -103,7 +104,7 @@ def is_regime_favorable(idx_close):
     return bool(val) if not pd.isna(val) else False
 
 
-def simulate_unlimited_trend_returns(opens, closes, sma20s, exit_below_sma20, cost_rate):
+def simulate_trend_with_hard_stop(opens, highs, lows, closes, sma20s, atrs, hard_stop_mult, exit_below_sma20, cost_rate):
     n = len(opens)
     trade_rets = np.full(n, np.nan, dtype=float)
     targets = np.zeros(n, dtype=int)
@@ -115,19 +116,28 @@ def simulate_unlimited_trend_returns(opens, closes, sma20s, exit_below_sma20, co
 
     for i in range(n - 1):
         entry = opens[i + 1]
-        if np.isnan(entry) or entry <= 0:
+        atr = atrs[i]
+        if np.isnan(entry) or np.isnan(atr) or entry <= 0 or atr <= 0:
             continue
 
+        hard_stop_price = entry - (hard_stop_mult * atr)
+        hard_stop_ret = (hard_stop_price - entry) / entry
+
         realized_ret = np.nan
-        if exit_below_sma20:
-            for j in range(i + 1, n):
-                c = closes[j]
-                s = sma20s[j]
-                if np.isnan(c) or np.isnan(s):
-                    continue
-                if c < s:
-                    realized_ret = ((c - entry) / entry) - cost_rate
-                    break
+        for j in range(i + 1, n):
+            l = lows[j]
+            c = closes[j]
+            s = sma20s[j]
+            if np.isnan(l) or np.isnan(c):
+                continue
+
+            if hard_stop_mult > 0 and l <= hard_stop_price:
+                realized_ret = hard_stop_ret - cost_rate
+                break
+
+            if exit_below_sma20 and (not np.isnan(s)) and (c < s):
+                realized_ret = ((c - entry) / entry) - cost_rate
+                break
 
         if np.isnan(realized_ret):
             realized_ret = ((final_close - entry) / entry) - cost_rate
@@ -173,10 +183,14 @@ def prepare_features_and_target(df, index_df):
     idx_ret_5d = idx_close.pct_change(5).reindex(data.index).fillna(0.0)
     data["Rel_Strength_5d"] = data["Ret_5d"] - idx_ret_5d
 
-    trade_rets, targets = simulate_unlimited_trend_returns(
+    trade_rets, targets = simulate_trend_with_hard_stop(
         opens=data["Open"].to_numpy(dtype=float),
+        highs=data["High"].to_numpy(dtype=float),
+        lows=data["Low"].to_numpy(dtype=float),
         closes=data["Close"].to_numpy(dtype=float),
         sma20s=data["SMA20"].to_numpy(dtype=float),
+        atrs=data["ATR"].to_numpy(dtype=float),
+        hard_stop_mult=HARD_STOP_ATR_MULT,
         exit_below_sma20=EXIT_BELOW_SMA20,
         cost_rate=COST_RATE
     )
@@ -273,9 +287,8 @@ def compute_report_card(panel_df, feature_cols):
         exp_pct = (np.mean(all_trade_rets) * 100.0) if all_trade_rets else 0.0
         max_loss_streak = max_consecutive_losses(all_trade_rets)
 
-        exit_tag = "SMA20 Cikis" if EXIT_BELOW_SMA20 else "Sinirsiz"
         return (
-            f"📉 *{TEST_DAYS}G Karne [{exit_tag} + 1d/1wk] ({len(daily_returns)} Gun):*\n"
+            f"📉 *{TEST_DAYS}G Karne [SMA20 + {HARD_STOP_ATR_MULT:.1f}xSL] ({len(daily_returns)} Gun):*\n"
             f"• Islem: `{total_trades}` | Isabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
             f"• Ort. Islem (Exp): `%{exp_pct:+.2f}` | Maks. Ardisik Zarar: `{max_loss_streak}`"
         )
@@ -308,17 +321,16 @@ def format_stock_block(row, risk_tl, is_signal=True):
     sma20 = row["SMA20"]
     prob = row["Prob"] * 100
     max_entry = ref_close + (0.35 * atr)
-    ref_stop_dist = max(1.5 * atr, 1e-6)
-    suggested_shares = int(risk_tl / ref_stop_dist) if atr > 0 else 0
+    hard_stop_dist = HARD_STOP_ATR_MULT * atr
+    suggested_shares = int(risk_tl / hard_stop_dist) if hard_stop_dist > 0 else 0
 
-    exit_line = f"• ♾️ Cikis Plani: `SMA20 ({sma20:.2f} TL)` altinda kapanis" if EXIT_BELOW_SMA20 else "• ♾️ Cikis Plani: `Sinirsiz Tutma`"
     tag = "🔹" if is_signal else "👀"
     return (
         f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | HacimX: `{row['Vol_Ratio_20']:.2f}` | 5G: `%{row['Ret_5d']*100:+.1f}`)\n"
         f"• Son Kapanis: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
         f"• Giris Ust Siniri: `{max_entry:.2f} TL`\n"
-        f"{exit_line}\n"
-        f"• ⚖️ Ornek Lot (1.5x ATR bazli): `{suggested_shares} lot`"
+        f"• 🛑 Sert Stop ({HARD_STOP_ATR_MULT:.1f}x ATR) / Trend: `SMA20 ({sma20:.2f} TL)`\n"
+        f"• ⚖️ Ornek Lot ({HARD_STOP_ATR_MULT:.1f}x ATR bazli): `{suggested_shares} lot`"
     )
 
 
