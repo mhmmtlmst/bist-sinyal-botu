@@ -20,7 +20,7 @@ jobs:
 
       - name: Kütüphaneleri yükle
         run: |
-          pip install yfinance pandas numpy lightgbm requests
+          pip install yfinance pandas numpy lightgbm scikit-learn requests
 
       - name: Sinyal botunu çalıştır
         env:
