@@ -26,11 +26,10 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# ATR Çarpanları, Rejim Filtresi ve Kasa Yönetimi
 ATR_PERIOD = 14
 STOP_ATR_MULT = 1.2
 TP_ATR_MULT = 1.2
-REQUIRE_BULL_REGIME = True  # XU100 > SMA20 ise alış sinyaline izin ver
+REQUIRE_BULL_REGIME = True
 ACCOUNT_BALANCE = 100000
 RISK_PER_TRADE = 0.01
 MIN_PROBABILITY = 0.55
@@ -107,27 +106,12 @@ def prepare_features_and_target(df, index_df):
     data["Rel_Strength_1d"] = data["Ret_1d"] - idx_ret_1d
     data["Index_Trend_20"] = idx_trend_20
 
+    # Seçenek B Hedef: Ertesi gün kapanışın açılıştan yüksek olması (next_close > next_open)
     next_open = data["Open"].shift(-1)
-    next_high = data["High"].shift(-1)
-    next_low = data["Low"].shift(-1)
     next_close = data["Close"].shift(-1)
 
-    target_tp = next_open + (TP_ATR_MULT * data["ATR"])
-    target_sl = next_open - (STOP_ATR_MULT * data["ATR"])
-
-    hit_tp = next_high >= target_tp
-    hit_sl = next_low <= target_sl
-
-    data["Target"] = np.where(hit_tp & (~hit_sl), 1, 0)
-
-    tp_ret = (target_tp - next_open) / (next_open + 1e-9)
-    sl_ret = (target_sl - next_open) / (next_open + 1e-9)
-    close_ret = (next_close - next_open) / (next_open + 1e-9)
-
-    data["Trade_Ret"] = np.where(
-        hit_sl, sl_ret,
-        np.where(hit_tp, tp_ret, close_ret)
-    ) - COST_RATE
+    data["Target"] = np.where(next_close > next_open, 1, 0)
+    data["Trade_Ret"] = ((next_close - next_open) / (next_open + 1e-9)) - COST_RATE
     return data
 
 
@@ -202,7 +186,7 @@ def compute_6m_report_card(panel_df, feature_cols):
         win_rate = (wins / max(total_trades, 1)) * 100.0
 
         return (
-            f"📉 *Son ~6A Model Karnesi ({len(daily_returns)} Aktif Gün, En İyi 2/Gün):*\n"
+            f"📉 *Son ~6A Model Karnesi [Open→Close] ({len(daily_returns)} Aktif Gün):*\n"
             f"• İşlem: `{total_trades}` | İsabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`"
         )
     except Exception as e:
@@ -244,8 +228,8 @@ def format_stock_block(row, risk_tl, is_signal=True):
         f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | RSI: `{row['RSI']:.0f}`)\n"
         f"• Son Kapanış: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
         f"• Giriş Üst Sınırı: `{max_entry:.2f} TL`\n"
-        f"• 🎯 Kar Al: `{take_profit:.2f} TL` (`+{tp_dist/ref_close*100:.1f}%`)\n"
-        f"• 🛑 Zarar Durdur: `{stop_loss:.2f} TL` (`-{sl_dist/ref_close*100:.1f}%`)\n"
+        f"• 🎯 Kar Al (Ref): `{take_profit:.2f} TL` (`+{tp_dist/ref_close*100:.1f}%`)\n"
+        f"• 🛑 Zarar Durdur (Ref): `{stop_loss:.2f} TL` (`-{sl_dist/ref_close*100:.1f}%`)\n"
         f"• ⚖️ Örnek Lot: `{suggested_shares} lot`"
     )
 
