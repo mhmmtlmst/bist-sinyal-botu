@@ -2,8 +2,9 @@ name: BIST Sabah Sinyal Botu
 
 on:
   schedule:
+    # Pazartesi - Cuma sabah Türkiye saati 08:15 (UTC 05:15)
     - cron: '15 5 * * 1-5'
-  workflow_dispatch:
+  workflow_dispatch: # İstediğiniz an manuel tetikleyebilmeniz için
 
 jobs:
   run-bot:
@@ -20,7 +21,7 @@ jobs:
 
       - name: Kütüphaneleri yükle
         run: |
-          pip install yfinance pandas numpy lightgbm scikit-learn requests
+          pip install yfinance pandas numpy lightgbm scikit-learn requests lxml html5lib
 
       - name: Sinyal botunu çalıştır
         env:
