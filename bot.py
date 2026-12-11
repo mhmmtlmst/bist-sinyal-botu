@@ -49,6 +49,7 @@ TEST_DAYS = 240
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+GITHUB_REPO = os.getenv("GITHUB_REPOSITORY", "<KULLANICI>/<REPO>")
 
 
 def load_portfolio_state():
@@ -379,7 +380,21 @@ def send_telegram_message(text):
     payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
-        "parse_mode": "Markdown"
+        "parse_mode": "Markdown",
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "📝 Alis / Satis Gir",
+                        "url": f"https://github.com/{GITHUB_REPO}/actions/workflows/portfolio.yml",
+                    },
+                    {
+                        "text": "⚙️ Tum Akislar",
+                        "url": f"https://github.com/{GITHUB_REPO}/actions",
+                    },
+                ]
+            ]
+        },
     }
     response = requests.post(url, json=payload, timeout=15)
     if response.status_code != 200:
