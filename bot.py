@@ -5,22 +5,62 @@ import pandas as pd
 import yfinance as yf
 import lightgbm as lgb
 
-TICKERS = [
-    "THYAO.IS", "TCELL.IS", "DOHOL.IS", "ENKAI.IS", "SASA.IS",
-    "VAKBN.IS", "KCHOL.IS", "AKBNK.IS", "ISCTR.IS", "EREGL.IS",
-    "BIMAS.IS", "ASELS.IS", "SISE.IS", "SAHOL.IS", "TUPRS.IS"
+# Yedek liste (Dinamik BIST 100 listesi çekilemezse devreye girer)
+FALLBACK_BIST100 = [
+    "AEFES.IS", "AGHOL.IS", "AHGAZ.IS", "AKBNK.IS", "AKSA.IS", "AKSEN.IS",
+    "ALARK.IS", "ALFAS.IS", "ALTNY.IS", "ANSGR.IS", "ARCLK.IS", "ARDYZ.IS",
+    "ASELS.IS", "ASTOR.IS", "BERA.IS", "BFREN.IS", "BIMAS.IS", "BINHO.IS",
+    "BRSAN.IS", "BRYAT.IS", "BSOKE.IS", "BTCIM.IS", "CANTE.IS", "CCOLA.IS",
+    "CIMSA.IS", "CWENE.IS", "DOAS.IS", "DOHOL.IS", "EGEEN.IS", "EKGYO.IS",
+    "ENERY.IS", "ENJSA.IS", "ENKAI.IS", "EREGL.IS", "EUPWR.IS", "FROTO.IS",
+    "GARAN.IS", "GESAN.IS", "GOLTS.IS", "GUBRF.IS", "HALKB.IS", "HEKTS.IS",
+    "ISCTR.IS", "ISGYO.IS", "ISMEN.IS", "KCAER.IS", "KCHOL.IS", "KLSER.IS",
+    "KONTR.IS", "KONYA.IS", "KOZAA.IS", "KOZAL.IS", "KRDMD.IS", "KTLEV.IS",
+    "LMKDC.IS", "MAVI.IS", "MGROS.IS", "MIATK.IS", "MPARK.IS", "ODAS.IS",
+    "OTKAR.IS", "OYAKC.IS", "PASEU.IS", "PATEK.IS", "PETKM.IS", "PGSUS.IS",
+    "REEDR.IS", "SAHOL.IS", "SASA.IS", "SDTTR.IS", "SISE.IS", "SKBNK.IS",
+    "SMRTG.IS", "SOKM.IS", "TABGD.IS", "TAVHL.IS", "TCELL.IS", "THYAO.IS",
+    "TKFEN.IS", "TOASO.IS", "TSKB.IS", "TTKOM.IS", "TTRAK.IS", "TUPRS.IS",
+    "TURSG.IS", "ULKER.IS", "VAKBN.IS", "VESBE.IS", "VESTL.IS", "YEOTK.IS",
+    "YKBNK.IS", "YYLGD.IS", "ZOREN.IS"
 ]
 INDEX_TICKER = "XU100.IS"
 
+# ATR Çarpanları ve Kasa Yönetimi
 ATR_PERIOD = 14
 STOP_ATR_MULT = 1.0
 TP_ATR_MULT = 1.8
 ACCOUNT_BALANCE = 100000
 RISK_PER_TRADE = 0.01
 MIN_PROBABILITY = 0.55
+WATCHLIST_COUNT = 3      # Eşiği geçmese bile raporda gösterilecek en iyi aday sayısı
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
+
+
+def get_bist100_tickers():
+    """Wikipedia veya halka açık kaynaklardan BIST 100 kodlarını çekmeye çalışır; olmazsa yedek listeyi döner."""
+    try:
+        url = "https://en.wikipedia.org/wiki/BIST_100"
+        headers = {"User-Agent": "Mozilla/5.0"}
+        resp = requests.get(url, headers=headers, timeout=10)
+        if resp.status_code == 200:
+            tables = pd.read_html(resp.text)
+            codes = set()
+            for tbl in tables:
+                for col in tbl.columns:
+                    col_str = str(col).lower()
+                    if any(k in col_str for k in ["ticker", "symbol", "code", "bist"]):
+                        for val in tbl[col].dropna().astype(str):
+                            clean = val.strip().upper().replace(".IS", "")
+                            if 3 <= len(clean) <= 6 and clean.isalpha():
+                                codes.add(f"{clean}.IS")
+            if len(codes) >= 50:
+                return sorted(list(codes))
+    except Exception as e:
+        print(f"Dinamik BIST100 listesi alınamadı, yedek liste kullanılıyor: {e}")
+    return FALLBACK_BIST100
 
 
 def calculate_rsi(series, period=14):
@@ -86,13 +126,40 @@ def send_telegram_message(text):
         print(f"Telegram hatası: {response.text}")
 
 
+def format_stock_block(row, risk_tl, is_signal=True):
+    symbol = row["Ticker"]
+    ref_close = row["Close"]
+    atr = row["ATR"]
+    prob = row["Prob"] * 100
+    sl_dist = STOP_ATR_MULT * atr
+    tp_dist = TP_ATR_MULT * atr
+    stop_loss = ref_close - sl_dist
+    take_profit = ref_close + tp_dist
+    max_entry = ref_close + (0.35 * atr)
+    suggested_shares = int(risk_tl / sl_dist) if sl_dist > 0 else 0
+
+    tag = "🔹" if is_signal else "👀"
+    return (
+        f"{tag} *{symbol}* (Skor: `%{prob:.1f}`)\n"
+        f"• Son Kapanış: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
+        f"• Giriş Üst Sınırı: `{max_entry:.2f} TL`\n"
+        f"• 🎯 Kar Al: `{take_profit:.2f} TL` (`+{tp_dist/ref_close*100:.1f}%`)\n"
+        f"• 🛑 Zarar Durdur: `{stop_loss:.2f} TL` (`-{sl_dist/ref_close*100:.1f}%`)\n"
+        f"• ⚖️ Örnek Lot: `{suggested_shares} lot`"
+    )
+
+
 def run_daily_scan():
+    tickers = get_bist100_tickers()
+    print(f"Taranacak hisse sayısı: {len(tickers)}")
+
     raw_data = yf.download(
-        TICKERS + [INDEX_TICKER],
+        tickers + [INDEX_TICKER],
         period="2y",
         interval="1d",
         group_by="ticker",
         auto_adjust=True,
+        threads=False,
         progress=False
     )
 
@@ -111,8 +178,10 @@ def run_daily_scan():
     train_frames = []
     latest_candidates = []
 
-    for ticker in TICKERS:
+    for ticker in tickers:
         try:
+            if ticker not in raw_data:
+                continue
             df = raw_data[ticker].dropna()
             if len(df) < 120:
                 continue
@@ -152,44 +221,36 @@ def run_daily_scan():
     candidates_df = pd.concat(latest_candidates, axis=0).dropna(subset=feature_cols)
     candidates_df["Prob"] = model.predict_proba(candidates_df[feature_cols])[:, 1]
     candidates_df = candidates_df.sort_values(by="Prob", ascending=False)
+
     top_picks = candidates_df[candidates_df["Prob"] >= MIN_PROBABILITY].head(2)
+    watchlist_picks = candidates_df.head(WATCHLIST_COUNT)
+
+    idx_20d = index_df["Close"].pct_change(20).iloc[-1] * 100
+    risk_tl = ACCOUNT_BALANCE * RISK_PER_TRADE
 
     header = (
-        f"📊 *BIST Seans Öncesi Sinyal Raporu*\n"
+        f"📊 *BIST 100 Seans Öncesi Sinyal Raporu*\n"
         f"📅 Baz Veri Tarihi: `{last_market_date}`\n"
-        f"📈 BIST100 20G Trend: `%{index_df['Close'].pct_change(20).iloc[-1]*100:.2f}`\n"
+        f"📈 BIST100 20G Trend: `%{idx_20d:.2f}` | Taranan: `{len(candidates_df)}`\n"
         f"━━━━━━━━━━━━━━━━━━━━\n"
     )
 
     if top_picks.empty:
+        watch_lines = [
+            format_stock_block(row, risk_tl, is_signal=False)
+            for _, row in watchlist_picks.iterrows()
+        ]
         body = (
-            "🛡️ *Bugün Uygun Sinyal Bulunamadı*\n"
-            f"Hiçbir hisse `%{MIN_PROBABILITY*100:.0f}` olasılık eşiğini geçemedi."
+            f"🛡️ *Eşik (`%{MIN_PROBABILITY*100:.0f}`) Geçilmedi — İzleme Listesi*\n"
+            "_Bugün tam sinyal çıkmadı; modelin en yüksek skor verdiği adaylar:_\n\n"
+            + "\n\n".join(watch_lines)
         )
     else:
-        lines = []
-        risk_tl = ACCOUNT_BALANCE * RISK_PER_TRADE
-        for _, row in top_picks.iterrows():
-            symbol = row["Ticker"]
-            ref_close = row["Close"]
-            atr = row["ATR"]
-            prob = row["Prob"] * 100
-            sl_dist = STOP_ATR_MULT * atr
-            tp_dist = TP_ATR_MULT * atr
-            stop_loss = ref_close - sl_dist
-            take_profit = ref_close + tp_dist
-            max_entry = ref_close + (0.35 * atr)
-            suggested_shares = int(risk_tl / sl_dist) if sl_dist > 0 else 0
-
-            lines.append(
-                f"🔹 *{symbol}* (Skor: `%{prob:.1f}`)\n"
-                f"• Son Kapanış: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
-                f"• Giriş Üst Sınırı: `{max_entry:.2f} TL`\n"
-                f"• 🎯 Kar Al: `{take_profit:.2f} TL` (`+{tp_dist/ref_close*100:.1f}%`)\n"
-                f"• 🛑 Zarar Durdur: `{stop_loss:.2f} TL` (`-{sl_dist/ref_close*100:.1f}%`)\n"
-                f"• ⚖️ Örnek Lot: `{suggested_shares} lot`"
-            )
-        body = "\n\n".join(lines)
+        signal_lines = [
+            format_stock_block(row, risk_tl, is_signal=True)
+            for _, row in top_picks.iterrows()
+        ]
+        body = "🎯 *Öne Çıkan Sinyaller*\n\n" + "\n\n".join(signal_lines)
 
     footer = (
         "\n━━━━━━━━━━━━━━━━━━━━\n"
