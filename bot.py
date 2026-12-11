@@ -42,7 +42,6 @@ TEST_DAYS = 120
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 
-# Opsiyonel Ücretsiz AI Ajan Anahtarları
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
@@ -200,7 +199,7 @@ def compute_6m_report_card(panel_df, feature_cols):
         return "📉 *6A Karne:* Hesaplama sırasında uyarı oluştu."
 
 
-# --- ÜCRETSİZ AI AJAN KATMANI (ANALİST + RİSK + FON MÜDÜRÜ) ---
+# --- FON KOMİTESİ AJANLARI (ANALİST + RİSK + FON MÜDÜRÜ) ---
 
 def _compact_candidates_payload(candidates_df):
     rows = []
@@ -241,15 +240,17 @@ def call_groq_analyst(context_dict):
                     "temperature": 0.2,
                     "max_tokens": 140
                 },
-                timeout=12
+                timeout=15
             )
             if resp.status_code == 200:
                 content = resp.json()["choices"][0]["message"]["content"].strip()
                 if content:
                     return content
+            else:
+                print(f"Groq ({model_name}) durum {resp.status_code}: {resp.text[:200]}")
         except Exception as e:
             print(f"Analist ajanı ({model_name}) hatası: {e}")
-    return None
+    return "Yanıt alınamadı (kota/model kontrolü gerekli)."
 
 
 def call_openrouter_risk_auditor(context_dict):
@@ -285,15 +286,17 @@ def call_openrouter_risk_auditor(context_dict):
                 content = resp.json()["choices"][0]["message"]["content"].strip()
                 if content:
                     return content
+            else:
+                print(f"OpenRouter ({model_name}) durum {resp.status_code}: {resp.text[:200]}")
         except Exception as e:
             print(f"Risk ajanı ({model_name}) hatası: {e}")
-    return None
+    return "Yanıt alınamadı (kota/model kontrolü gerekli)."
 
 
 def call_gemini_fund_manager(context_dict, analyst_note, risk_note):
     if not GEMINI_API_KEY:
         return None
-    models = ["gemini-2.5-flash", "gemini-2.0-flash"]
+    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
     prompt = (
         "Sen bir fon müdürüsün. Aşağıdaki sayısal piyasa verisini, Analist notunu ve Risk notunu "
         "değerlendirip Türkçe olarak tek bir kısa paragrafta (maksimum 2-3 cümle) "
@@ -321,9 +324,11 @@ def call_gemini_fund_manager(context_dict, analyst_note, risk_note):
                 text = "".join(p.get("text", "") for p in parts).strip()
                 if text:
                     return text
+            else:
+                print(f"Gemini ({model_name}) durum {resp.status_code}: {resp.text[:200]}")
         except Exception as e:
             print(f"Fon Müdürü ajanı ({model_name}) hatası: {e}")
-    return None
+    return "Yanıt alınamadı (kota/anahtar kontrolü gerekli)."
 
 
 def run_fund_committee(last_market_date, idx_20d, is_bull_now, candidates_df, report_card_text):
