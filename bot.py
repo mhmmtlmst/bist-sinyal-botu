@@ -26,11 +26,13 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Sayısal Çekirdek Parametreleri (0.8x TP / 1.2x SL)
+# Sayısal Çekirdek ve Rejim Parametreleri
 ATR_PERIOD = 14
 STOP_ATR_MULT = 1.2
 TP_ATR_MULT = 0.8
 REQUIRE_BULL_REGIME = True
+REQUIRE_STRONG_TREND = True
+MAX_ATR_PCT = 0.08
 ACCOUNT_BALANCE = 100000
 RISK_PER_TRADE = 0.01
 MIN_PROBABILITY = 0.52
@@ -73,6 +75,17 @@ def calculate_atr(df, period=14):
     return tr.rolling(period).mean()
 
 
+def is_regime_favorable(idx_close, idx_sma20, idx_sma50):
+    bull_20 = bool(idx_close.iloc[-1] > idx_sma20.iloc[-1])
+    if not REQUIRE_BULL_REGIME:
+        return True
+    if not bull_20:
+        return False
+    if REQUIRE_STRONG_TREND and not pd.isna(idx_sma50.iloc[-1]):
+        return bool(idx_sma20.iloc[-1] > idx_sma50.iloc[-1])
+    return True
+
+
 def prepare_features_and_target(df, index_df):
     data = df.copy()
     data["ATR"] = calculate_atr(data, ATR_PERIOD)
@@ -84,12 +97,19 @@ def prepare_features_and_target(df, index_df):
     data["Vol_Ratio_20"] = data["Volume"] / (data["Volume"].rolling(20).mean() + 1e-9)
     data["Candle_Pos"] = (data["Close"] - data["Low"]) / ((data["High"] - data["Low"]) + 1e-9)
 
-    # Momentum + hacim kalitesi filtresi
-    data["Quality_Setup"] = ((data["Ret_1d"] > 0) & (data["Vol_Ratio_20"] > 1.15)).astype(float)
+    # Momentum + hacim + aşırı oynaklık sınırı
+    data["Quality_Setup"] = (
+        (data["Ret_1d"] > 0) &
+        (data["Vol_Ratio_20"] > 1.15) &
+        (data["ATR_Pct"] <= MAX_ATR_PCT)
+    ).astype(float)
 
     idx_close = index_df["Close"]
     idx_sma20 = idx_close.rolling(20).mean()
-    data["Idx_Bull"] = (idx_close > idx_sma20).astype(float).reindex(data.index).fillna(0.0)
+    idx_sma50 = idx_close.rolling(50).mean()
+
+    regime_series = (idx_close > idx_sma20) & (idx_sma20 > idx_sma50)
+    data["Idx_Bull"] = regime_series.astype(float).reindex(data.index).fillna(0.0)
     idx_ret_1d = idx_close.pct_change(1).reindex(data.index).fillna(0.0)
     data["Rel_Strength_1d"] = data["Ret_1d"] - idx_ret_1d
 
@@ -133,6 +153,19 @@ def build_model(X_train, y_train):
     return model
 
 
+def max_consecutive_losses(trade_returns):
+    streak = 0
+    max_streak = 0
+    for r in trade_returns:
+        if r <= 0:
+            streak += 1
+            if streak > max_streak:
+                max_streak = streak
+        else:
+            streak = 0
+    return max_streak
+
+
 def compute_6m_report_card(panel_df, feature_cols):
     try:
         df_valid = panel_df.dropna(subset=feature_cols + ["Trade_Ret", "Target"]).copy()
@@ -152,8 +185,8 @@ def compute_6m_report_card(panel_df, feature_cols):
         hist_model = build_model(train_hist[feature_cols], train_hist["Target"])
 
         daily_returns = []
+        all_trade_rets = []
         wins = 0
-        total_trades = 0
 
         for dt in test_dates:
             day_slice = df_valid[df_valid["Date"] == dt].copy()
@@ -173,22 +206,27 @@ def compute_6m_report_card(panel_df, feature_cols):
             daily_returns.append(day_ret)
 
             for r in top_day["Trade_Ret"]:
-                total_trades += 1
-                if r > 0:
+                r_val = float(r)
+                all_trade_rets.append(r_val)
+                if r_val > 0:
                     wins += 1
 
         if not daily_returns:
-            return "📉 *6A Karne:* Rejim filtresi nedeniyle aktif işlem günü oluşmadı."
+            return "📉 *6A Karne:* Güçlü rejim filtresi nedeniyle aktif işlem günü oluşmadı."
 
+        total_trades = len(all_trade_rets)
         eq = np.cumprod(1.0 + np.array(daily_returns))
         total_ret_pct = (eq[-1] - 1.0) * 100.0
         peak = np.maximum.accumulate(eq)
         max_dd_pct = ((eq - peak) / peak).min() * 100.0
         win_rate = (wins / max(total_trades, 1)) * 100.0
+        exp_pct = (np.mean(all_trade_rets) * 100.0) if all_trade_rets else 0.0
+        max_loss_streak = max_consecutive_losses(all_trade_rets)
 
         return (
-            f"📉 *Son ~6A Karne [Sade TP 0.8x / SL 1.2x] ({len(daily_returns)} Gün):*\n"
-            f"• İşlem: `{total_trades}` | İsabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`"
+            f"📉 *Son ~6A Karne [Sert Rejim 0.8x/1.2x] ({len(daily_returns)} Gün):*\n"
+            f"• İşlem: `{total_trades}` | İsabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
+            f"• Ort. İşlem (Exp): `%{exp_pct:+.2f}` | Maks. Ardışık Zarar: `{max_loss_streak}`"
         )
     except Exception as e:
         print(f"Karne hesaplama hatası: {e}")
@@ -260,7 +298,8 @@ def run_daily_scan():
 
     idx_close = index_df["Close"]
     idx_sma20 = idx_close.rolling(20).mean()
-    is_bull_now = bool(idx_close.iloc[-1] > idx_sma20.iloc[-1])
+    idx_sma50 = idx_close.rolling(50).mean()
+    is_bull_now = is_regime_favorable(idx_close, idx_sma20, idx_sma50)
 
     feature_cols = [
         "ATR_Pct", "Ret_1d", "Ret_5d", "Dist_SMA20",
@@ -316,7 +355,7 @@ def run_daily_scan():
 
     idx_20d = idx_close.pct_change(20).iloc[-1] * 100
     risk_tl = ACCOUNT_BALANCE * RISK_PER_TRADE
-    regime_label = "Pozitif (>SMA20)" if is_bull_now else "Zayıf (<SMA20)"
+    regime_label = "Güçlü (>SMA20>SMA50)" if is_bull_now else "Zayıf/Kararsız"
 
     header = (
         f"📊 *BIST 100 Seans Öncesi Sinyal Raporu*\n"
@@ -332,7 +371,7 @@ def run_daily_scan():
         ]
         body = (
             "🛑 *Rejim Filtresi Aktif: Alış Sinyali Üretilmedi*\n"
-            "_XU100 20G ortalamasının altında; yalnızca referans izleme adayları:_\n\n"
+            "_XU100 güçlü trend koşulunu sağlamıyor; yalnızca referans izleme adayları:_\n\n"
             + "\n\n".join(watch_lines)
         )
     elif top_picks.empty:
@@ -362,4 +401,3 @@ def run_daily_scan():
 
 if __name__ == "__main__":
     run_daily_scan()
- 
