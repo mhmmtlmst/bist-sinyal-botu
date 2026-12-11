@@ -26,15 +26,17 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Optimize Edilmis Sayisal Cekirdek (5G Tutma + Kaliteli Trend + 1d/1wk Rejim)
+# Sayisal Cekirdek: Sinirsiz Tutma + SMA20 Trend Cikis + Asiri Sicrama Filtresi
 ATR_PERIOD = 14
-HOLD_DAYS = 5
 REQUIRE_BULL_REGIME = True
 REQUIRE_SMA20_SLOPE = True
 SMA20_SLOPE_LOOKBACK = 5
 REQUIRE_WEEKLY_TREND = True
 WEEKLY_SMA_PERIOD = 10
+EXIT_BELOW_SMA20 = True
 MAX_ATR_PCT = 0.08
+MAX_RET_5D = 0.25
+MAX_DIST_SMA20 = 0.20
 ACCOUNT_BALANCE = 100000
 RISK_PER_TRADE = 0.01
 MIN_PROBABILITY = 0.55
@@ -101,6 +103,42 @@ def is_regime_favorable(idx_close):
     return bool(val) if not pd.isna(val) else False
 
 
+def simulate_unlimited_trend_returns(opens, closes, sma20s, exit_below_sma20, cost_rate):
+    n = len(opens)
+    trade_rets = np.full(n, np.nan, dtype=float)
+    targets = np.zeros(n, dtype=int)
+
+    valid_closes = closes[~np.isnan(closes)]
+    if len(valid_closes) == 0:
+        return trade_rets, targets
+    final_close = float(valid_closes[-1])
+
+    for i in range(n - 1):
+        entry = opens[i + 1]
+        if np.isnan(entry) or entry <= 0:
+            continue
+
+        realized_ret = np.nan
+        if exit_below_sma20:
+            for j in range(i + 1, n):
+                c = closes[j]
+                s = sma20s[j]
+                if np.isnan(c) or np.isnan(s):
+                    continue
+                if c < s:
+                    realized_ret = ((c - entry) / entry) - cost_rate
+                    break
+
+        if np.isnan(realized_ret):
+            realized_ret = ((final_close - entry) / entry) - cost_rate
+
+        if not np.isnan(realized_ret):
+            trade_rets[i] = realized_ret
+            targets[i] = 1 if realized_ret > 0 else 0
+
+    return trade_rets, targets
+
+
 def prepare_features_and_target(df, index_df):
     data = df.copy()
     data["ATR"] = calculate_atr(data, ATR_PERIOD)
@@ -112,6 +150,7 @@ def prepare_features_and_target(df, index_df):
 
     sma20 = data["Close"].rolling(20).mean()
     sma50 = data["Close"].rolling(50).mean()
+    data["SMA20"] = sma20
     data["Dist_SMA20"] = (data["Close"] / (sma20 + 1e-9)) - 1
     data["Dist_SMA50"] = (data["Close"] / (sma50 + 1e-9)) - 1
 
@@ -120,7 +159,9 @@ def prepare_features_and_target(df, index_df):
 
     data["Quality_Setup"] = (
         (data["Ret_5d"] > 0) &
+        (data["Ret_5d"] <= MAX_RET_5D) &
         (data["Dist_SMA20"] > 0) &
+        (data["Dist_SMA20"] <= MAX_DIST_SMA20) &
         (data["Vol_Ratio_20"] > 1.10) &
         (data["ATR_Pct"] <= MAX_ATR_PCT)
     ).astype(float)
@@ -132,12 +173,16 @@ def prepare_features_and_target(df, index_df):
     idx_ret_5d = idx_close.pct_change(5).reindex(data.index).fillna(0.0)
     data["Rel_Strength_5d"] = data["Ret_5d"] - idx_ret_5d
 
-    entry_price = data["Open"].shift(-1)
-    exit_price = data["Close"].shift(-HOLD_DAYS)
+    trade_rets, targets = simulate_unlimited_trend_returns(
+        opens=data["Open"].to_numpy(dtype=float),
+        closes=data["Close"].to_numpy(dtype=float),
+        sma20s=data["SMA20"].to_numpy(dtype=float),
+        exit_below_sma20=EXIT_BELOW_SMA20,
+        cost_rate=COST_RATE
+    )
 
-    fwd_ret = (exit_price - entry_price) / (entry_price + 1e-9)
-    data["Trade_Ret"] = fwd_ret - COST_RATE
-    data["Target"] = np.where(data["Trade_Ret"] > 0, 1, 0)
+    data["Trade_Ret"] = trade_rets
+    data["Target"] = targets
     return data
 
 
@@ -176,11 +221,10 @@ def compute_report_card(panel_df, feature_cols):
         df_valid["Date"] = pd.to_datetime(df_valid["Date"])
         unique_dates = sorted(df_valid["Date"].unique())
 
-        min_required = TEST_DAYS + HOLD_DAYS + 60
-        if len(unique_dates) < min_required:
+        if len(unique_dates) < TEST_DAYS + 60:
             return "📉 *Karne:* Yeterli gecmis veri bulunamadi."
 
-        test_dates = unique_dates[-(TEST_DAYS + HOLD_DAYS):-HOLD_DAYS]
+        test_dates = unique_dates[-(TEST_DAYS + 1):-1]
         cutoff_date = test_dates[0]
 
         train_hist = df_valid[df_valid["Date"] < cutoff_date]
@@ -229,8 +273,9 @@ def compute_report_card(panel_df, feature_cols):
         exp_pct = (np.mean(all_trade_rets) * 100.0) if all_trade_rets else 0.0
         max_loss_streak = max_consecutive_losses(all_trade_rets)
 
+        exit_tag = "SMA20 Cikis" if EXIT_BELOW_SMA20 else "Sinirsiz"
         return (
-            f"📉 *{TEST_DAYS}G Karne [{HOLD_DAYS}G Kaliteli Trend + 1d/1wk] ({len(daily_returns)} Gun):*\n"
+            f"📉 *{TEST_DAYS}G Karne [{exit_tag} + 1d/1wk] ({len(daily_returns)} Gun):*\n"
             f"• Islem: `{total_trades}` | Isabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
             f"• Ort. Islem (Exp): `%{exp_pct:+.2f}` | Maks. Ardisik Zarar: `{max_loss_streak}`"
         )
@@ -260,17 +305,19 @@ def format_stock_block(row, risk_tl, is_signal=True):
     symbol = row["Ticker"]
     ref_close = row["Close"]
     atr = row["ATR"]
+    sma20 = row["SMA20"]
     prob = row["Prob"] * 100
     max_entry = ref_close + (0.35 * atr)
     ref_stop_dist = max(1.5 * atr, 1e-6)
     suggested_shares = int(risk_tl / ref_stop_dist) if atr > 0 else 0
 
+    exit_line = f"• ♾️ Cikis Plani: `SMA20 ({sma20:.2f} TL)` altinda kapanis" if EXIT_BELOW_SMA20 else "• ♾️ Cikis Plani: `Sinirsiz Tutma`"
     tag = "🔹" if is_signal else "👀"
     return (
         f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | HacimX: `{row['Vol_Ratio_20']:.2f}` | 5G: `%{row['Ret_5d']*100:+.1f}`)\n"
         f"• Son Kapanis: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
         f"• Giris Ust Siniri: `{max_entry:.2f} TL`\n"
-        f"• ⏳ Cikis Plani: `{HOLD_DAYS} is gunu` sonra kapanis\n"
+        f"{exit_line}\n"
         f"• ⚖️ Ornek Lot (1.5x ATR bazli): `{suggested_shares} lot`"
     )
 
