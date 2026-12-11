@@ -1,5 +1,4 @@
 import os
-import json
 import requests
 import numpy as np
 import pandas as pd
@@ -27,7 +26,7 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# En iyi dengeli sayısal çekirdek (0.8x TP / 1.2x SL)
+# Sayısal Çekirdek Parametreleri (0.8x TP / 1.2x SL)
 ATR_PERIOD = 14
 STOP_ATR_MULT = 1.2
 TP_ATR_MULT = 0.8
@@ -41,10 +40,6 @@ TEST_DAYS = 120
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
-
-GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
-OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 
 
 def get_bist100_tickers():
@@ -89,6 +84,7 @@ def prepare_features_and_target(df, index_df):
     data["Vol_Ratio_20"] = data["Volume"] / (data["Volume"].rolling(20).mean() + 1e-9)
     data["Candle_Pos"] = (data["Close"] - data["Low"]) / ((data["High"] - data["Low"]) + 1e-9)
 
+    # Momentum + hacim kalitesi filtresi
     data["Quality_Setup"] = ((data["Ret_1d"] > 0) & (data["Vol_Ratio_20"] > 1.15)).astype(float)
 
     idx_close = index_df["Close"]
@@ -198,167 +194,6 @@ def compute_6m_report_card(panel_df, feature_cols):
         print(f"Karne hesaplama hatası: {e}")
         return "📉 *6A Karne:* Hesaplama sırasında uyarı oluştu."
 
-
-# --- FON KOMİTESİ AJANLARI (ANALİST + RİSK + FON MÜDÜRÜ) ---
-
-def _compact_candidates_payload(candidates_df):
-    rows = []
-    for _, r in candidates_df.head(3).iterrows():
-        atr_pct = (float(r["ATR"]) / (float(r["Close"]) + 1e-9)) * 100.0
-        rows.append({
-            "hisse": r["Ticker"],
-            "skor_pct": round(float(r["Prob"]) * 100.0, 1),
-            "hacim_x": round(float(r["Vol_Ratio_20"]), 2),
-            "atr_pct": round(atr_pct, 2),
-            "ret_1d_pct": round(float(r["Ret_1d"]) * 100.0, 2)
-        })
-    return rows
-
-
-def call_groq_analyst(context_dict):
-    if not GROQ_API_KEY:
-        return None
-    models = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
-    system_prompt = (
-        "Sen bir BIST 100 piyasa analistisin. Yalnızca Türkçe ve en fazla 2 kısa cümleyle "
-        "endeks rejimi ile öne çıkan adayların momentum/hacim görünümünü özetle. Kesin yatırım tavsiyesi verme."
-    )
-    for model_name in models:
-        try:
-            resp = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {GROQ_API_KEY}",
-                    "Content-Type": "application/json"
-                },
-                json={
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": json.dumps(context_dict, ensure_ascii=False)}
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": 140
-                },
-                timeout=15
-            )
-            if resp.status_code == 200:
-                content = resp.json()["choices"][0]["message"]["content"].strip()
-                if content:
-                    return content
-            else:
-                print(f"Groq ({model_name}) durum {resp.status_code}: {resp.text[:200]}")
-        except Exception as e:
-            print(f"Analist ajanı ({model_name}) hatası: {e}")
-    return "Yanıt alınamadı (kota/model kontrolü gerekli)."
-
-
-def call_openrouter_risk_auditor(context_dict):
-    if not OPENROUTER_API_KEY:
-        return None
-    models = ["meta-llama/llama-3.3-70b-instruct:free", "mistralai/mistral-7b-instruct:free"]
-    system_prompt = (
-        "Sen bir BIST risk denetçisisin. Seçilen hisseler için oynaklık, açılış boşluğu (gap), "
-        "tedbir/VBTS ve KAP haber hassasiyetine dair Türkçe ve en fazla 2 kısa cümlelik risk uyarısı yaz."
-    )
-    for model_name in models:
-        try:
-            resp = requests.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                    "Content-Type": "application/json",
-                    "HTTP-Referer": "https://github.com/bist-signal-bot",
-                    "X-Title": "BIST Signal Fund Committee"
-                },
-                json={
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": json.dumps(context_dict, ensure_ascii=False)}
-                    ],
-                    "temperature": 0.2,
-                    "max_tokens": 140
-                },
-                timeout=15
-            )
-            if resp.status_code == 200:
-                content = resp.json()["choices"][0]["message"]["content"].strip()
-                if content:
-                    return content
-            else:
-                print(f"OpenRouter ({model_name}) durum {resp.status_code}: {resp.text[:200]}")
-        except Exception as e:
-            print(f"Risk ajanı ({model_name}) hatası: {e}")
-    return "Yanıt alınamadı (kota/model kontrolü gerekli)."
-
-
-def call_gemini_fund_manager(context_dict, analyst_note, risk_note):
-    if not GEMINI_API_KEY:
-        return None
-    models = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
-    prompt = (
-        "Sen bir fon müdürüsün. Aşağıdaki sayısal piyasa verisini, Analist notunu ve Risk notunu "
-        "değerlendirip Türkçe olarak tek bir kısa paragrafta (maksimum 2-3 cümle) "
-        "'DURUŞ: TEMKİNLİ / İZLEME / SEÇİCİ' etiketiyle günün operasyonel özetini yaz. "
-        "Kesin al/sat tavsiyesi verme.\n\n"
-        f"Veri: {json.dumps(context_dict, ensure_ascii=False)}\n"
-        f"Analist Notu: {analyst_note or 'Yok'}\n"
-        f"Risk Notu: {risk_note or 'Yok'}"
-    )
-    for model_name in models:
-        try:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}"
-            resp = requests.post(
-                url,
-                headers={"Content-Type": "application/json"},
-                json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"temperature": 0.25, "maxOutputTokens": 180}
-                },
-                timeout=15
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                parts = data.get("candidates", [{}])[0].get("content", {}).get("parts", [])
-                text = "".join(p.get("text", "") for p in parts).strip()
-                if text:
-                    return text
-            else:
-                print(f"Gemini ({model_name}) durum {resp.status_code}: {resp.text[:200]}")
-        except Exception as e:
-            print(f"Fon Müdürü ajanı ({model_name}) hatası: {e}")
-    return "Yanıt alınamadı (kota/anahtar kontrolü gerekli)."
-
-
-def run_fund_committee(last_market_date, idx_20d, is_bull_now, candidates_df, report_card_text):
-    context_dict = {
-        "tarih": last_market_date,
-        "xu100_20g_pct": round(float(idx_20d), 2),
-        "rejim": "Pozitif (>SMA20)" if is_bull_now else "Zayıf (<SMA20)",
-        "adaylar": _compact_candidates_payload(candidates_df),
-        "karne_ozeti": report_card_text
-    }
-
-    analyst_note = call_groq_analyst(context_dict)
-    risk_note = call_openrouter_risk_auditor(context_dict)
-    manager_note = call_gemini_fund_manager(context_dict, analyst_note, risk_note)
-
-    lines = []
-    if analyst_note:
-        lines.append(f"🧠 *Analist:* {analyst_note}")
-    if risk_note:
-        lines.append(f"🛡️ *Risk:* {risk_note}")
-    if manager_note:
-        lines.append(f"👔 *Fon Müdürü:* {manager_note}")
-
-    if not lines:
-        return ""
-
-    return "\n*🏢 Fon Komitesi Görüşü*\n" + "\n".join(lines)
-
-
-# --- TELEGRAM VE ANA TARAMA ---
 
 def send_telegram_message(text):
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
@@ -517,19 +352,9 @@ def run_daily_scan():
         ]
         body = "🎯 *Öne Çıkan Sinyaller*\n\n" + "\n\n".join(signal_lines)
 
-    committee_block = run_fund_committee(
-        last_market_date=last_market_date,
-        idx_20d=idx_20d,
-        is_bull_now=is_bull_now,
-        candidates_df=candidates_df,
-        report_card_text=report_card_text
-    )
-
     footer = (
         f"\n━━━━━━━━━━━━━━━━━━━━\n"
-        f"{report_card_text}"
-        f"{committee_block}"
-        f"{stale_note}\n"
+        f"{report_card_text}{stale_note}\n"
         "⚠️ _Tedbir/VBTS ve 09:55 açılış eşleşmesini kontrol edin. Yatırım tavsiyesi değildir._"
     )
     send_telegram_message(header + body + footer)
@@ -537,3 +362,4 @@ def run_daily_scan():
 
 if __name__ == "__main__":
     run_daily_scan()
+ 
