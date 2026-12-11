@@ -26,15 +26,10 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Sayisal Cekirdek: Hafif Kademeli TP + 2.0xSL + %60 SMA20 Trend Takibi + 1d/1wk Rejim
+# Sayisal Cekirdek: SMA20 Cikis + 2.5x ATR Sert Stop + +2.5x ATR Karda Basabas (Breakeven)
 ATR_PERIOD = 14
-SL_ATR_MULT = 2.0
-TP1_ATR_MULT = 2.5
-TP2_ATR_MULT = 4.5
-TP1_SIZE_FRAC = 0.25
-TP2_SIZE_FRAC = 0.15  # Kalan %60 pay SMA20 altinda kapanisa kadar tasinir
-MOVE_STOP_TO_BE_ON_TP1 = True
-
+HARD_STOP_ATR_MULT = 2.5
+BREAKEVEN_TRIGGER_ATR_MULT = 2.5
 REQUIRE_BULL_REGIME = True
 REQUIRE_SMA20_SLOPE = True
 SMA20_SLOPE_LOOKBACK = 5
@@ -110,7 +105,18 @@ def is_regime_favorable(idx_close):
     return bool(val) if not pd.isna(val) else False
 
 
-def simulate_scaled_tp_sl_returns(opens, highs, lows, closes, sma20s, atrs, cost_rate):
+def simulate_trend_with_hard_stop(
+    opens,
+    highs,
+    lows,
+    closes,
+    sma20s,
+    atrs,
+    hard_stop_mult,
+    be_trigger_mult,
+    exit_below_sma20,
+    cost_rate,
+):
     n = len(opens)
     trade_rets = np.full(n, np.nan, dtype=float)
     targets = np.zeros(n, dtype=int)
@@ -120,25 +126,17 @@ def simulate_scaled_tp_sl_returns(opens, highs, lows, closes, sma20s, atrs, cost
         return trade_rets, targets
     final_close = float(valid_closes[-1])
 
-    tp1_frac = float(np.clip(TP1_SIZE_FRAC, 0.0, 1.0))
-    tp2_frac = float(np.clip(TP2_SIZE_FRAC, 0.0, 1.0 - tp1_frac))
-
     for i in range(n - 1):
         entry = opens[i + 1]
         atr = atrs[i]
         if np.isnan(entry) or np.isnan(atr) or entry <= 0 or atr <= 0:
             continue
 
-        sl_price = entry - (SL_ATR_MULT * atr)
-        tp1_price = entry + (TP1_ATR_MULT * atr)
-        tp2_price = entry + (TP2_ATR_MULT * atr)
+        initial_stop = entry - (hard_stop_mult * atr)
+        be_trigger_price = entry + (be_trigger_mult * atr) if be_trigger_mult > 0 else np.inf
+        be_armed = False
 
-        rem_pos = 1.0
-        realized_pnl_sum = 0.0
-        tp1_hit = False
-        tp2_hit = False
-        closed_all = False
-
+        realized_ret = np.nan
         for j in range(i + 1, n):
             h = highs[j]
             l = lows[j]
@@ -147,48 +145,25 @@ def simulate_scaled_tp_sl_returns(opens, highs, lows, closes, sma20s, atrs, cost
             if np.isnan(h) or np.isnan(l) or np.isnan(c):
                 continue
 
-            active_stop = entry if (MOVE_STOP_TO_BE_ON_TP1 and tp1_hit) else sl_price
+            active_stop = entry if be_armed else initial_stop
 
-            if l <= active_stop:
-                leg_ret = ((active_stop - entry) / entry) - cost_rate
-                realized_pnl_sum += rem_pos * leg_ret
-                rem_pos = 0.0
-                closed_all = True
+            if hard_stop_mult > 0 and l <= active_stop:
+                realized_ret = ((active_stop - entry) / entry) - cost_rate
                 break
 
-            if (not tp1_hit) and tp1_frac > 0.0 and h >= tp1_price:
-                leg_size = min(tp1_frac, rem_pos)
-                leg_ret = ((tp1_price - entry) / entry) - cost_rate
-                realized_pnl_sum += leg_size * leg_ret
-                rem_pos = max(0.0, rem_pos - leg_size)
-                tp1_hit = True
-                if rem_pos <= 1e-9:
-                    closed_all = True
-                    break
+            if (not be_armed) and be_trigger_mult > 0 and h >= be_trigger_price:
+                be_armed = True
 
-            if (not tp2_hit) and tp2_frac > 0.0 and h >= tp2_price:
-                leg_size = min(tp2_frac, rem_pos)
-                leg_ret = ((tp2_price - entry) / entry) - cost_rate
-                realized_pnl_sum += leg_size * leg_ret
-                rem_pos = max(0.0, rem_pos - leg_size)
-                tp2_hit = True
-                if rem_pos <= 1e-9:
-                    closed_all = True
-                    break
-
-            if EXIT_BELOW_SMA20 and (not np.isnan(s)) and (c < s) and rem_pos > 1e-9:
-                leg_ret = ((c - entry) / entry) - cost_rate
-                realized_pnl_sum += rem_pos * leg_ret
-                rem_pos = 0.0
-                closed_all = True
+            if exit_below_sma20 and (not np.isnan(s)) and (c < s):
+                realized_ret = ((c - entry) / entry) - cost_rate
                 break
 
-        if (not closed_all) and rem_pos > 1e-9:
-            leg_ret = ((final_close - entry) / entry) - cost_rate
-            realized_pnl_sum += rem_pos * leg_ret
+        if np.isnan(realized_ret):
+            realized_ret = ((final_close - entry) / entry) - cost_rate
 
-        trade_rets[i] = realized_pnl_sum
-        targets[i] = 1 if realized_pnl_sum > 0 else 0
+        if not np.isnan(realized_ret):
+            trade_rets[i] = realized_ret
+            targets[i] = 1 if realized_ret > 0 else 0
 
     return trade_rets, targets
 
@@ -227,14 +202,17 @@ def prepare_features_and_target(df, index_df):
     idx_ret_5d = idx_close.pct_change(5).reindex(data.index).fillna(0.0)
     data["Rel_Strength_5d"] = data["Ret_5d"] - idx_ret_5d
 
-    trade_rets, targets = simulate_scaled_tp_sl_returns(
+    trade_rets, targets = simulate_trend_with_hard_stop(
         opens=data["Open"].to_numpy(dtype=float),
         highs=data["High"].to_numpy(dtype=float),
         lows=data["Low"].to_numpy(dtype=float),
         closes=data["Close"].to_numpy(dtype=float),
         sma20s=data["SMA20"].to_numpy(dtype=float),
         atrs=data["ATR"].to_numpy(dtype=float),
-        cost_rate=COST_RATE
+        hard_stop_mult=HARD_STOP_ATR_MULT,
+        be_trigger_mult=BREAKEVEN_TRIGGER_ATR_MULT,
+        exit_below_sma20=EXIT_BELOW_SMA20,
+        cost_rate=COST_RATE,
     )
 
     data["Trade_Ret"] = trade_rets
@@ -330,7 +308,7 @@ def compute_report_card(panel_df, feature_cols):
         max_loss_streak = max_consecutive_losses(all_trade_rets)
 
         return (
-            f"📉 *{TEST_DAYS}G Karne [Hafif TP + {SL_ATR_MULT:.1f}xSL] ({len(daily_returns)} Gun):*\n"
+            f"📉 *{TEST_DAYS}G Karne [SMA20 + {HARD_STOP_ATR_MULT:.1f}xSL + BE@{BREAKEVEN_TRIGGER_ATR_MULT:.1f}x] ({len(daily_returns)} Gun):*\n"
             f"• Islem: `{total_trades}` | Isabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
             f"• Ort. Islem (Exp): `%{exp_pct:+.2f}` | Maks. Ardisik Zarar: `{max_loss_streak}`"
         )
@@ -362,23 +340,18 @@ def format_stock_block(row, risk_tl, is_signal=True):
     atr = row["ATR"]
     sma20 = row["SMA20"]
     prob = row["Prob"] * 100
-
     max_entry = ref_close + (0.35 * atr)
-    sl_price = ref_close - (SL_ATR_MULT * atr)
-    tp1_price = ref_close + (TP1_ATR_MULT * atr)
-    tp2_price = ref_close + (TP2_ATR_MULT * atr)
-
-    sl_dist = max(SL_ATR_MULT * atr, 1e-6)
-    suggested_shares = int(risk_tl / sl_dist) if atr > 0 else 0
+    hard_stop_dist = HARD_STOP_ATR_MULT * atr
+    be_level = ref_close + (BREAKEVEN_TRIGGER_ATR_MULT * atr)
+    suggested_shares = int(risk_tl / hard_stop_dist) if hard_stop_dist > 0 else 0
 
     tag = "🔹" if is_signal else "👀"
     return (
         f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | HacimX: `{row['Vol_Ratio_20']:.2f}` | 5G: `%{row['Ret_5d']*100:+.1f}`)\n"
         f"• Son Kapanis: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
         f"• Giris Ust Siniri: `{max_entry:.2f} TL`\n"
-        f"• 🎯 Kademeli TP: `TP1 {tp1_price:.2f} TL (%{int(TP1_SIZE_FRAC*100)})` / `TP2 {tp2_price:.2f} TL (%{int(TP2_SIZE_FRAC*100)})`\n"
-        f"• 🛑 SL: `{sl_price:.2f} TL` (`{SL_ATR_MULT:.1f}x ATR`) | Kalan Trend: `SMA20 ({sma20:.2f} TL)`\n"
-        f"• ⚖️ Ornek Lot ({SL_ATR_MULT:.1f}x ATR bazli): `{suggested_shares} lot`"
+        f"• 🛑 Sert Stop ({HARD_STOP_ATR_MULT:.1f}x ATR) / BE Tetik: `{be_level:.2f} TL` | Trend: `SMA20 ({sma20:.2f} TL)`\n"
+        f"• ⚖️ Ornek Lot ({HARD_STOP_ATR_MULT:.1f}x ATR bazli): `{suggested_shares} lot`"
     )
 
 
