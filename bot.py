@@ -26,10 +26,10 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Sayisal Cekirdek: SMA20 Cikis + 2.5x ATR Sert Stop + +2.5x ATR Karda Basabas (Breakeven)
+# Sayisal Cekirdek: SMA20 Cikis + 2.5x ATR Sert Stop + MIN_PROBABILITY Karne Filtresi
 ATR_PERIOD = 14
 HARD_STOP_ATR_MULT = 2.5
-BREAKEVEN_TRIGGER_ATR_MULT = 2.5
+BREAKEVEN_TRIGGER_ATR_MULT = 0.0  # Devre disi (getiriyi korumak icin)
 REQUIRE_BULL_REGIME = True
 REQUIRE_SMA20_SLOPE = True
 SMA20_SLOPE_LOOKBACK = 5
@@ -284,7 +284,11 @@ def compute_report_card(panel_df, feature_cols):
 
             pool = qualified.copy()
             pool["Prob"] = hist_model.predict_proba(pool[feature_cols])[:, 1]
-            top_day = pool.sort_values(by="Prob", ascending=False).head(2)
+            eligible = pool[pool["Prob"] >= MIN_PROBABILITY]
+            if eligible.empty:
+                continue
+
+            top_day = eligible.sort_values(by="Prob", ascending=False).head(2)
 
             day_ret = float(top_day["Trade_Ret"].mean())
             daily_returns.append(day_ret)
@@ -308,7 +312,7 @@ def compute_report_card(panel_df, feature_cols):
         max_loss_streak = max_consecutive_losses(all_trade_rets)
 
         return (
-            f"📉 *{TEST_DAYS}G Karne [SMA20 + {HARD_STOP_ATR_MULT:.1f}xSL + BE@{BREAKEVEN_TRIGGER_ATR_MULT:.1f}x] ({len(daily_returns)} Gun):*\n"
+            f"📉 *{TEST_DAYS}G Karne [SMA20 + {HARD_STOP_ATR_MULT:.1f}xSL | P>={MIN_PROBABILITY:.2f}] ({len(daily_returns)} Gun):*\n"
             f"• Islem: `{total_trades}` | Isabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
             f"• Ort. Islem (Exp): `%{exp_pct:+.2f}` | Maks. Ardisik Zarar: `{max_loss_streak}`"
         )
@@ -342,7 +346,6 @@ def format_stock_block(row, risk_tl, is_signal=True):
     prob = row["Prob"] * 100
     max_entry = ref_close + (0.35 * atr)
     hard_stop_dist = HARD_STOP_ATR_MULT * atr
-    be_level = ref_close + (BREAKEVEN_TRIGGER_ATR_MULT * atr)
     suggested_shares = int(risk_tl / hard_stop_dist) if hard_stop_dist > 0 else 0
 
     tag = "🔹" if is_signal else "👀"
@@ -350,7 +353,7 @@ def format_stock_block(row, risk_tl, is_signal=True):
         f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | HacimX: `{row['Vol_Ratio_20']:.2f}` | 5G: `%{row['Ret_5d']*100:+.1f}`)\n"
         f"• Son Kapanis: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
         f"• Giris Ust Siniri: `{max_entry:.2f} TL`\n"
-        f"• 🛑 Sert Stop ({HARD_STOP_ATR_MULT:.1f}x ATR) / BE Tetik: `{be_level:.2f} TL` | Trend: `SMA20 ({sma20:.2f} TL)`\n"
+        f"• 🛑 Sert Stop ({HARD_STOP_ATR_MULT:.1f}x ATR) / Trend: `SMA20 ({sma20:.2f} TL)`\n"
         f"• ⚖️ Ornek Lot ({HARD_STOP_ATR_MULT:.1f}x ATR bazli): `{suggested_shares} lot`"
     )
 
