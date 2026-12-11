@@ -1,3 +1,13 @@
+File "/home/runner/work/bist-sinyal-botu/bist-sinyal-botu/bot.py", line 227
+    max_loss_streak = max_consecutive_losses
+SyntaxError: expected 'except' or 'finally' block
+```[span_1](start_span)[span_1](end_span)
+
+`compute_report_card` fonksiyonundaki `try:` bloğunun altındaki `return (...)` ve `except Exception as e:` satırları yapıştırma sırasında eksik kalmış[span_2](start_span)[span_2](end_span).
+
+Aşağıda dosyanın tamamını eksiksiz olarak yeniden bırakıyorum; kodu seçip kopyalarken en alta kadar inip tamamının seçildiğinden emin olarak `bot.py` içine yapıştırabilirsin:
+
+```python
 import os
 import requests
 import numpy as np
@@ -26,7 +36,7 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Sayısal Çekirdek ve Rejim Parametreleri
+# Sayisal Cekirdek ve Rejim Parametreleri
 ATR_PERIOD = 14
 STOP_ATR_MULT = 1.0
 TP_ATR_MULT = 1.2
@@ -64,7 +74,7 @@ def get_bist100_tickers():
             if len(codes) >= 50:
                 return sorted(list(codes))
     except Exception as e:
-        print(f"Dinamik BIST100 listesi alınamadı, yedek liste kullanılıyor: {e}")
+        print(f"Dinamik BIST100 listesi alinamadi, yedek liste kullaniliyor: {e}")
     return FALLBACK_BIST100
 
 
@@ -176,14 +186,14 @@ def compute_report_card(panel_df, feature_cols):
         unique_dates = sorted(df_valid["Date"].unique())
 
         if len(unique_dates) < TEST_DAYS + 60:
-            return "📉 *Karne:* Yeterli geçmiş veri bulunamadı."
+            return "📉 *Karne:* Yeterli gecmis veri bulunamadi."
 
         test_dates = unique_dates[-(TEST_DAYS + 1):-1]
         cutoff_date = test_dates[0]
 
         train_hist = df_valid[df_valid["Date"] < cutoff_date]
         if len(train_hist) < 500:
-            return "📉 *Karne:* Eğitim penceresi için yeterli satır yok."
+            return "📉 *Karne:* Egitim penceresi icin yeterli satir yok."
 
         hist_model = build_model(train_hist[feature_cols], train_hist["Target"])
 
@@ -215,7 +225,7 @@ def compute_report_card(panel_df, feature_cols):
                     wins += 1
 
         if not daily_returns:
-            return f"📉 *{TEST_DAYS}G Karne:* Rejim filtresi nedeniyle aktif işlem günü oluşmadı."
+            return f"📉 *{TEST_DAYS}G Karne:* Rejim filtresi nedeniyle aktif islem gunu olusmadi."
 
         total_trades = len(all_trade_rets)
         eq = np.cumprod(1.0 + np.array(daily_returns))
@@ -224,4 +234,181 @@ def compute_report_card(panel_df, feature_cols):
         max_dd_pct = ((eq - peak) / peak).min() * 100.0
         win_rate = (wins / max(total_trades, 1)) * 100.0
         exp_pct = (np.mean(all_trade_rets) * 100.0) if all_trade_rets else 0.0
-        max_loss_streak = max_consecutive_losses
+        max_loss_streak = max_consecutive_losses(all_trade_rets)
+
+        return (
+            f"📉 *{TEST_DAYS}G Karne [TP 1.2x / SL 1.0x] ({len(daily_returns)} Gun):*\n"
+            f"• Islem: `{total_trades}` | Isabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`\n"
+            f"• Ort. Islem (Exp): `%{exp_pct:+.2f}` | Maks. Ardisik Zarar: `{max_loss_streak}`"
+        )
+    except Exception as e:
+        print(f"Karne hesaplama hatasi: {e}")
+        return "📉 *Karne:* Hesaplama sirasinda uyari olustu."
+
+
+def send_telegram_message(text):
+    if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
+        print("Telegram secret eksik.")
+        print(text)
+        return
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": text,
+        "parse_mode": "Markdown"
+    }
+    response = requests.post(url, json=payload, timeout=15)
+    if response.status_code != 200:
+        print(f"Telegram hatasi: {response.text}")
+
+
+def format_stock_block(row, risk_tl, is_signal=True):
+    symbol = row["Ticker"]
+    ref_close = row["Close"]
+    atr = row["ATR"]
+    prob = row["Prob"] * 100
+    sl_dist = STOP_ATR_MULT * atr
+    tp_dist = TP_ATR_MULT * atr
+    stop_loss = ref_close - sl_dist
+    take_profit = ref_close + tp_dist
+    max_entry = ref_close + (0.35 * atr)
+    suggested_shares = int(risk_tl / sl_dist) if sl_dist > 0 else 0
+
+    tag = "🔹" if is_signal else "👀"
+    return (
+        f"{tag} *{symbol}* (Skor: `%{prob:.1f}` | HacimX: `{row['Vol_Ratio_20']:.2f}`)\n"
+        f"• Son Kapanis: `{ref_close:.2f} TL` | ATR: `{atr:.2f}`\n"
+        f"• Giris Ust Siniri: `{max_entry:.2f} TL`\n"
+        f"• 🎯 Kar Al: `{take_profit:.2f} TL` (`+{tp_dist/ref_close*100:.1f}%`)\n"
+        f"• 🛑 Zarar Durdur: `{stop_loss:.2f} TL` (`-{sl_dist/ref_close*100:.1f}%`)\n"
+        f"• ⚖️ Ornek Lot: `{suggested_shares} lot`"
+    )
+
+
+def run_daily_scan():
+    tickers = get_bist100_tickers()
+    raw_data = yf.download(
+        tickers + [INDEX_TICKER],
+        period="2y",
+        interval="1d",
+        group_by="ticker",
+        auto_adjust=True,
+        threads=False,
+        progress=False
+    )
+
+    if raw_data.empty or INDEX_TICKER not in raw_data:
+        send_telegram_message("⚠️ *BIST Bot Uyarisi:* Veri cekilemedi. Bugun sinyal uretilmedi.")
+        return
+
+    index_df = raw_data[INDEX_TICKER].dropna()
+    last_bar_dt = index_df.index[-1]
+    last_market_date = last_bar_dt.strftime("%Y-%m-%d")
+
+    days_old = (datetime.now().date() - last_bar_dt.date()).days
+    stale_note = "\n⚠️ _Not: Son veri 2+ gun eski gorunuyor (tatil veya veri gecikmesi olabilir)._" if days_old >= 2 else ""
+
+    idx_close = index_df["Close"]
+    is_bull_now = is_regime_favorable(idx_close)
+
+    feature_cols = [
+        "ATR_Pct", "Ret_1d", "Ret_5d", "Dist_SMA20",
+        "Vol_Ratio_20", "Candle_Pos", "Quality_Setup",
+        "Idx_Bull", "Rel_Strength_1d"
+    ]
+
+    panel_frames = []
+    latest_candidates = []
+
+    for ticker in tickers:
+        try:
+            if ticker not in raw_data:
+                continue
+            df = raw_data[ticker].dropna()
+            if len(df) < 120:
+                continue
+
+            avg_tl_volume = (df["Close"] * df["Volume"]).tail(20).mean()
+            if avg_tl_volume < 50_000_000:
+                continue
+
+            processed = prepare_features_and_target(df, index_df)
+            symbol = ticker.replace(".IS", "")
+
+            latest_row = processed.iloc[[-1]].copy()
+            latest_row["Ticker"] = symbol
+            latest_candidates.append(latest_row)
+
+            hist_df = processed.iloc[:-1].copy()
+            hist_df["Ticker"] = symbol
+            hist_df["Date"] = hist_df.index
+            panel_frames.append(hist_df)
+        except Exception as e:
+            print(f"{ticker} hatasi: {e}")
+
+    if not panel_frames or not latest_candidates:
+        send_telegram_message("⚠️ *BIST Bot Uyarisi:* Yeterli veri olusturulamadi.")
+        return
+
+    panel_df = pd.concat(panel_frames, axis=0)
+    report_card_text = compute_report_card(panel_df, feature_cols)
+
+    full_train = panel_df.dropna(subset=feature_cols + ["Target"])
+    model = build_model(full_train[feature_cols], full_train["Target"])
+
+    candidates_df = pd.concat(latest_candidates, axis=0).dropna(subset=feature_cols)
+    candidates_df["Prob"] = model.predict_proba(candidates_df[feature_cols])[:, 1]
+    candidates_df = candidates_df.sort_values(by="Prob", ascending=False)
+
+    top_picks = candidates_df[candidates_df["Prob"] >= MIN_PROBABILITY].head(2)
+    watchlist_picks = candidates_df.head(WATCHLIST_COUNT)
+
+    idx_20d = idx_close.pct_change(20).iloc[-1] * 100
+    risk_tl = ACCOUNT_BALANCE * RISK_PER_TRADE
+    regime_label = "Pozitif Egim (>SMA20)" if is_bull_now else "Zayif/Egim Yok"
+
+    header = (
+        f"📊 *BIST 100 Seans Oncesi Sinyal Raporu*\n"
+        f"📅 Baz Veri Tarihi: `{last_market_date}`\n"
+        f"📈 BIST100: `%{idx_20d:.2f}` ({regime_label}) | Taranan: `{len(candidates_df)}`\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+    )
+
+    if REQUIRE_BULL_REGIME and not is_bull_now:
+        watch_lines = [
+            format_stock_block(row, risk_tl, is_signal=False)
+            for _, row in watchlist_picks.iterrows()
+        ]
+        body = (
+            "🛑 *Rejim Filtresi Aktif: Alis Sinyali Uretilmedi*\n"
+            "_XU100 SMA20 uzeri + pozitif egim kosulunu saglamiyor; yalnizca referans izleme adaylari:_\n\n"
+            + "\n\n".join(watch_lines)
+        )
+    elif top_picks.empty:
+        watch_lines = [
+            format_stock_block(row, risk_tl, is_signal=False)
+            for _, row in watchlist_picks.iterrows()
+        ]
+        body = (
+            f"🛡️ *Esik (`%{MIN_PROBABILITY*100:.0f}`) Gecilmedi — Izleme Listesi*\n"
+            "_Bugun tam sinyal cikmadi; modelin en yuksek skor verdigi adaylar:_\n\n"
+            + "\n\n".join(watch_lines)
+        )
+    else:
+        signal_lines = [
+            format_stock_block(row, risk_tl, is_signal=True)
+            for _, row in top_picks.iterrows()
+        ]
+        body = "🎯 *One Cikan Sinyaller*\n\n" + "\n\n".join(signal_lines)
+
+    footer = (
+        f"\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"{report_card_text}{stale_note}\n"
+        "⚠️ _Tedbir/VBTS ve 09:55 acilis eslesmesini kontrol edin. Yatirim tavsiyesi degildir._"
+    )
+    send_telegram_message(header + body + footer)
+
+
+if __name__ == "__main__":
+    run_daily_scan()
