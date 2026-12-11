@@ -26,10 +26,10 @@ FALLBACK_BIST100 = [
 ]
 INDEX_TICKER = "XU100.IS"
 
-# Sadeleştirilmiş Parametreler
+# Simetrik ATR Çarpanları ve Seçici Parametreler
 ATR_PERIOD = 14
-STOP_ATR_MULT = 1.2
-TP_ATR_MULT = 0.8
+STOP_ATR_MULT = 1.0
+TP_ATR_MULT = 1.0
 REQUIRE_BULL_REGIME = True
 ACCOUNT_BALANCE = 100000
 RISK_PER_TRADE = 0.01
@@ -84,8 +84,12 @@ def prepare_features_and_target(df, index_df):
     data["Vol_Ratio_20"] = data["Volume"] / (data["Volume"].rolling(20).mean() + 1e-9)
     data["Candle_Pos"] = (data["Close"] - data["Low"]) / ((data["High"] - data["Low"]) + 1e-9)
 
-    # Sade momentum + hacim kalitesi filtresi
-    data["Quality_Setup"] = ((data["Ret_1d"] > 0) & (data["Vol_Ratio_20"] > 1.15)).astype(float)
+    # Seçici momentum + hacim kalitesi filtresi
+    data["Quality_Setup"] = (
+        (data["Ret_1d"] > 0) &
+        (data["Ret_5d"] > -0.02) &
+        (data["Vol_Ratio_20"] > 1.25)
+    ).astype(float)
 
     idx_close = index_df["Close"]
     idx_sma20 = idx_close.rolling(20).mean()
@@ -121,9 +125,9 @@ def build_model(X_train, y_train):
     model = lgb.LGBMClassifier(
         n_estimators=100,
         learning_rate=0.03,
-        num_leaves=12,
+        num_leaves=10,
         max_depth=3,
-        min_child_samples=50,
+        min_child_samples=60,
         subsample=0.8,
         colsample_bytree=0.8,
         random_state=42,
@@ -162,7 +166,6 @@ def compute_6m_report_card(panel_df, feature_cols):
             if REQUIRE_BULL_REGIME and float(day_slice["Idx_Bull"].iloc[0]) < 0.5:
                 continue
 
-            # Önce momentum+hacim kalitesi olanları öne al; yoksa tüm adaylara bak
             qualified = day_slice[day_slice["Quality_Setup"] > 0.5]
             pool = qualified if not qualified.empty else day_slice
 
@@ -188,7 +191,7 @@ def compute_6m_report_card(panel_df, feature_cols):
         win_rate = (wins / max(total_trades, 1)) * 100.0
 
         return (
-            f"📉 *Son ~6A Karne [Sade TP 0.8x / SL 1.2x] ({len(daily_returns)} Gün):*\n"
+            f"📉 *Son ~6A Karne [Simetrik 1.0x/1.0x] ({len(daily_returns)} Gün):*\n"
             f"• İşlem: `{total_trades}` | İsabet: `%{win_rate:.1f}` | Getiri: `%{total_ret_pct:+.1f}` | MaxDD: `%{max_dd_pct:.1f}`"
         )
     except Exception as e:
