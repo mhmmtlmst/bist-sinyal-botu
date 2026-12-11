@@ -1,11 +1,3 @@
-File "/home/runner/work/bist-sinyal-botu/bist-sinyal-botu/bot.py", line 227
-    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-SyntaxError: invalid syntax
-```[span_1](start_span)[span_1](end_span)
-
-Mobilde tarayıcı editöründe düzenlerken veya yapıştırırken satır kayması ya da eksik/fazla karakter kalmış olabilir. Tekrar uğraşmadan doğrudan tamamını temizleyip tek parça olarak yapıştırabileceğin eksiksiz `bot.py` kodunu aşağıya bırakıyorum:
-
-```python
 import os
 import requests
 import numpy as np
